@@ -27,9 +27,10 @@ local SPAM_INTERVAL = 0.01
 local state = {
     autoParry = true,
     autoSpam = true,
-    manualSpam = false,
-    triggerBot = false,
-    subUiVisible = true,
+    spamUiCreated = false,
+    tiUiCreated = false,
+    manualSpamActive = false,
+    triggerBotActive = false,
     destroyed = false,
     parryCount = 0,
     spamCount = 0,
@@ -622,77 +623,117 @@ local function computeDynamicParryRadius(approachSpeed, accel, ping)
 end
 
 -- Cleanup old GUIs
-for _, name in ipairs({ "AutoParryHubGui", "MSpamTriggerGui" }) do
+for _, name in ipairs({ "AutoParryHubGui", "SpamSeparateGui", "TiSeparateGui" }) do
     local old = playerGui:FindFirstChild(name)
     if old then
         old:Destroy()
     end
 end
 
-local function makeTickRow(parent, yPos, labelText, getCheckedFn, onToggleFn)
-    local row = Instance.new("TextButton")
-    row.Size = UDim2.new(1, -20, 0, 34)
-    row.Position = UDim2.fromOffset(10, yPos)
-    row.BackgroundColor3 = Color3.fromRGB(30, 33, 42)
-    row.BorderSizePixel = 0
-    row.Text = ""
-    row.Parent = parent
+local spamGui = nil
+local spamBtn = nil
+local tiGui = nil
+local tiBtn = nil
 
-    local rowCorner = Instance.new("UICorner")
-    rowCorner.CornerRadius = UDim.new(0, 8)
-    rowCorner.Parent = row
-
-    local box = Instance.new("Frame")
-    box.Size = UDim2.fromOffset(22, 22)
-    box.Position = UDim2.new(1, -30, 0.5, -11)
-    box.BackgroundColor3 = Color3.fromRGB(165, 45, 55)
-    box.BorderSizePixel = 0
-    box.Parent = row
-
-    local boxCorner = Instance.new("UICorner")
-    boxCorner.CornerRadius = UDim.new(0, 5)
-    boxCorner.Parent = box
-
-    local tickMark = Instance.new("TextLabel")
-    tickMark.Size = UDim2.fromScale(1, 1)
-    tickMark.BackgroundTransparency = 1
-    tickMark.Text = ""
-    tickMark.TextColor3 = Color3.fromRGB(255, 255, 255)
-    tickMark.Font = Enum.Font.GothamBold
-    tickMark.TextSize = 14
-    tickMark.Parent = box
-
-    local textLbl = Instance.new("TextLabel")
-    textLbl.Size = UDim2.new(1, -44, 1, 0)
-    textLbl.Position = UDim2.fromOffset(10, 0)
-    textLbl.BackgroundTransparency = 1
-    textLbl.Text = labelText
-    textLbl.TextColor3 = Color3.fromRGB(235, 240, 250)
-    textLbl.Font = Enum.Font.GothamSemibold
-    textLbl.TextSize = 12
-    textLbl.TextXAlignment = Enum.TextXAlignment.Left
-    textLbl.TextTruncate = Enum.TextTruncate.AtEnd
-    textLbl.Parent = row
-
-    row.MouseButton1Click:Connect(function()
-        onToggleFn()
-    end)
-
-    return function()
-        local checked = getCheckedFn() == true
-        if checked then
-            box.BackgroundColor3 = Color3.fromRGB(35, 155, 85)
-            tickMark.Text = "✓"
-            row.BackgroundColor3 = Color3.fromRGB(26, 44, 35)
-        else
-            box.BackgroundColor3 = Color3.fromRGB(165, 45, 55)
-            tickMark.Text = ""
-            row.BackgroundColor3 = Color3.fromRGB(30, 33, 42)
-        end
+local function styleToggleButton(btn, tagName, isOn)
+    if not btn then
+        return
+    end
+    if isOn then
+        btn.Text = string.format("%s (ON)", tagName)
+        btn.BackgroundColor3 = Color3.fromRGB(32, 158, 84)
+    else
+        btn.Text = string.format("%s (OFF)", tagName)
+        btn.BackgroundColor3 = Color3.fromRGB(168, 44, 54)
     end
 end
 
--- 1) Main UI (Auto Parry + Auto Spam + Launcher for Sub-UI)
+-- Spawn separate SPAM UI on the LEFT side (never overlaps TI UI on the RIGHT side)
+local function createSpamUi()
+    if spamGui then
+        return
+    end
+    state.spamUiCreated = true
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "SpamSeparateGui"
+    sg.ResetOnSpawn = false
+    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    sg.Parent = playerGui
+
+    local btn = Instance.new("TextButton")
+    btn.Name = "SpamToggleCard"
+    btn.Size = UDim2.fromOffset(132, 54)
+    btn.Position = UDim2.new(0.16, 0, 0.42, 0) -- Left side
+    btn.BorderSizePixel = 0
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 15
+    btn.Active = true
+    btn.Draggable = true
+    btn.Parent = sg
+
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
+    local st = Instance.new("UIStroke", btn)
+    st.Color = Color3.fromRGB(255, 255, 255)
+    st.Transparency = 0.75
+    st.Thickness = 1.2
+
+    btn.MouseButton1Click:Connect(function()
+        state.manualSpamActive = not state.manualSpamActive
+        state.lastStatus = state.manualSpamActive and "SPAM (ON)" or "SPAM (OFF)"
+        styleToggleButton(btn, "SPAM", state.manualSpamActive)
+    end)
+
+    spamGui = sg
+    spamBtn = btn
+    styleToggleButton(spamBtn, "SPAM", state.manualSpamActive)
+end
+
+-- Spawn separate TI (Trigger Bot) UI on the RIGHT side (never overlaps SPAM UI on the LEFT side)
+local function createTiUi()
+    if tiGui then
+        return
+    end
+    state.tiUiCreated = true
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "TiSeparateGui"
+    sg.ResetOnSpawn = false
+    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    sg.Parent = playerGui
+
+    local btn = Instance.new("TextButton")
+    btn.Name = "TiToggleCard"
+    btn.Size = UDim2.fromOffset(132, 54)
+    btn.Position = UDim2.new(0.84, -132, 0.42, 0) -- Right side
+    btn.BorderSizePixel = 0
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 15
+    btn.Active = true
+    btn.Draggable = true
+    btn.Parent = sg
+
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
+    local st = Instance.new("UIStroke", btn)
+    st.Color = Color3.fromRGB(255, 255, 255)
+    st.Transparency = 0.75
+    st.Thickness = 1.2
+
+    btn.MouseButton1Click:Connect(function()
+        state.triggerBotActive = not state.triggerBotActive
+        state.triggeredThisTurn = false
+        state.lastStatus = state.triggerBotActive and "TI (ON)" or "TI (OFF)"
+        styleToggleButton(btn, "TI", state.triggerBotActive)
+    end)
+
+    tiGui = sg
+    tiBtn = btn
+    styleToggleButton(tiBtn, "TI", state.triggerBotActive)
+end
+
+-- Main UI: Auto Parry + Auto Spam + Open SPAM UI + Open TI UI
 local mainGui = Instance.new("ScreenGui")
 mainGui.Name = "AutoParryHubGui"
 mainGui.ResetOnSpawn = false
@@ -701,8 +742,8 @@ mainGui.Parent = playerGui
 
 local mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainFrame"
-mainFrame.Size = UDim2.fromOffset(244, 186)
-mainFrame.Position = UDim2.new(0.5, -260, 0.14, 0)
+mainFrame.Size = UDim2.fromOffset(244, 212)
+mainFrame.Position = UDim2.new(0.5, -122, 0.12, 0)
 mainFrame.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
 mainFrame.BorderSizePixel = 0
 mainFrame.Active = true
@@ -725,143 +766,92 @@ mainTitle.TextSize = 13
 mainTitle.TextXAlignment = Enum.TextXAlignment.Left
 mainTitle.Parent = mainFrame
 
-local refreshMainParryTick = makeTickRow(mainFrame, 34, "Auto Parry (Smart)", function()
-    return state.autoParry
-end, function()
-    state.autoParry = not state.autoParry
-    state.lastStatus = state.autoParry and "AutoParry ON" or "AutoParry OFF"
-end)
-
-local refreshMainSpamTick = makeTickRow(mainFrame, 72, "Auto Spam (Clash 0.01s)", function()
-    return state.autoSpam
-end, function()
-    state.autoSpam = not state.autoSpam
-    state.lastStatus = state.autoSpam and "AutoSpam ON" or "AutoSpam OFF"
-end)
-
-local openSubUiBtn = Instance.new("TextButton")
-openSubUiBtn.Name = "OpenMSpamTriggerBtn"
-openSubUiBtn.Size = UDim2.new(1, -20, 0, 30)
-openSubUiBtn.Position = UDim2.fromOffset(10, 112)
-openSubUiBtn.BackgroundColor3 = Color3.fromRGB(48, 76, 138)
-openSubUiBtn.BorderSizePixel = 0
-openSubUiBtn.Text = "MSpam & Trigger UI"
-openSubUiBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-openSubUiBtn.Font = Enum.Font.GothamBold
-openSubUiBtn.TextSize = 12
-openSubUiBtn.Parent = mainFrame
-Instance.new("UICorner", openSubUiBtn).CornerRadius = UDim.new(0, 7)
-
-local mainStatus = Instance.new("TextLabel")
-mainStatus.Size = UDim2.new(1, -20, 0, 24)
-mainStatus.Position = UDim2.fromOffset(10, 148)
-mainStatus.BackgroundTransparency = 1
-mainStatus.TextColor3 = Color3.fromRGB(175, 185, 200)
-mainStatus.Font = Enum.Font.Gotham
-mainStatus.TextSize = 11
-mainStatus.TextXAlignment = Enum.TextXAlignment.Left
-mainStatus.TextTruncate = Enum.TextTruncate.AtEnd
-mainStatus.Parent = mainFrame
-
--- 2) Separate Sub-UI (Manual Spam + Trigger Bot)
-local subGui = Instance.new("ScreenGui")
-subGui.Name = "MSpamTriggerGui"
-subGui.ResetOnSpawn = false
-subGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-subGui.Parent = playerGui
-
-local subFrame = Instance.new("Frame")
-subFrame.Name = "SubFrame"
-subFrame.Size = UDim2.fromOffset(244, 152)
-subFrame.Position = UDim2.new(0.5, 16, 0.14, 0)
-subFrame.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
-subFrame.BorderSizePixel = 0
-subFrame.Active = true
-subFrame.Draggable = true
-subFrame.Visible = state.subUiVisible
-subFrame.Parent = subGui
-
-Instance.new("UICorner", subFrame).CornerRadius = UDim.new(0, 10)
-local subStroke = Instance.new("UIStroke", subFrame)
-subStroke.Color = Color3.fromRGB(58, 64, 80)
-subStroke.Thickness = 1
-
-local subTitle = Instance.new("TextLabel")
-subTitle.Size = UDim2.new(1, -44, 0, 24)
-subTitle.Position = UDim2.fromOffset(10, 6)
-subTitle.BackgroundTransparency = 1
-subTitle.Text = "MSPAM & TRIGGER"
-subTitle.TextColor3 = Color3.fromRGB(235, 240, 250)
-subTitle.Font = Enum.Font.GothamBold
-subTitle.TextSize = 13
-subTitle.TextXAlignment = Enum.TextXAlignment.Left
-subTitle.Parent = subFrame
-
-local closeSubBtn = Instance.new("TextButton")
-closeSubBtn.Size = UDim2.fromOffset(24, 22)
-closeSubBtn.Position = UDim2.new(1, -34, 0, 7)
-closeSubBtn.BackgroundColor3 = Color3.fromRGB(50, 55, 68)
-closeSubBtn.BorderSizePixel = 0
-closeSubBtn.Text = "X"
-closeSubBtn.TextColor3 = Color3.fromRGB(235, 240, 250)
-closeSubBtn.Font = Enum.Font.GothamBold
-closeSubBtn.TextSize = 11
-closeSubBtn.Parent = subFrame
-Instance.new("UICorner", closeSubBtn).CornerRadius = UDim.new(0, 6)
-
-local refreshManualSpamTick = makeTickRow(subFrame, 34, "MSpam (0.01s)", function()
-    return state.manualSpam
-end, function()
-    state.manualSpam = not state.manualSpam
-    state.lastStatus = state.manualSpam and "MSpam ON" or "MSpam OFF"
-end)
-
-local refreshTriggerBotTick = makeTickRow(subFrame, 72, "Trigger Bot (Instant)", function()
-    return state.triggerBot
-end, function()
-    state.triggerBot = not state.triggerBot
-    state.triggeredThisTurn = false
-    state.lastStatus = state.triggerBot and "Trigger ON" or "Trigger OFF"
-end)
-
-local subStatus = Instance.new("TextLabel")
-subStatus.Size = UDim2.new(1, -20, 0, 24)
-subStatus.Position = UDim2.fromOffset(10, 114)
-subStatus.BackgroundTransparency = 1
-subStatus.TextColor3 = Color3.fromRGB(175, 185, 200)
-subStatus.Font = Enum.Font.Gotham
-subStatus.TextSize = 11
-subStatus.TextXAlignment = Enum.TextXAlignment.Left
-subStatus.TextTruncate = Enum.TextTruncate.AtEnd
-subStatus.Parent = subFrame
-
-local function refreshUi()
-    refreshMainParryTick()
-    refreshMainSpamTick()
-    refreshManualSpamTick()
-    refreshTriggerBotTick()
-
-    subFrame.Visible = state.subUiVisible
-    if state.subUiVisible then
-        openSubUiBtn.Text = "MSpam & Trigger UI: SHOWN"
-        openSubUiBtn.BackgroundColor3 = Color3.fromRGB(48, 76, 138)
-    else
-        openSubUiBtn.Text = "Open MSpam & Trigger UI"
-        openSubUiBtn.BackgroundColor3 = Color3.fromRGB(36, 40, 50)
-    end
-
-    local infoText = string.format("P:%d | S:%d | %s", state.parryCount, state.spamCount, state.lastStatus)
-    mainStatus.Text = infoText
-    subStatus.Text = infoText
+local function makeMainButton(yPos)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, -20, 0, 32)
+    btn.Position = UDim2.fromOffset(10, yPos)
+    btn.BorderSizePixel = 0
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 12
+    btn.Parent = mainFrame
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 7)
+    return btn
 end
 
-openSubUiBtn.MouseButton1Click:Connect(function()
-    state.subUiVisible = not state.subUiVisible
+local btnAutoParry = makeMainButton(34)
+local btnAutoSpam = makeMainButton(70)
+local btnOpenSpamUi = makeMainButton(106)
+local btnOpenTiUi = makeMainButton(142)
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1, -20, 0, 24)
+statusLabel.Position = UDim2.fromOffset(10, 180)
+statusLabel.BackgroundTransparency = 1
+statusLabel.TextColor3 = Color3.fromRGB(175, 185, 200)
+statusLabel.Font = Enum.Font.Gotham
+statusLabel.TextSize = 11
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+statusLabel.Parent = mainFrame
+
+local function refreshUi()
+    if state.autoParry then
+        btnAutoParry.Text = "Auto Parry (ON)"
+        btnAutoParry.BackgroundColor3 = Color3.fromRGB(35, 155, 85)
+    else
+        btnAutoParry.Text = "Auto Parry (OFF)"
+        btnAutoParry.BackgroundColor3 = Color3.fromRGB(165, 45, 55)
+    end
+
+    if state.autoSpam then
+        btnAutoSpam.Text = "Auto Spam (ON)"
+        btnAutoSpam.BackgroundColor3 = Color3.fromRGB(35, 155, 85)
+    else
+        btnAutoSpam.Text = "Auto Spam (OFF)"
+        btnAutoSpam.BackgroundColor3 = Color3.fromRGB(165, 45, 55)
+    end
+
+    if state.spamUiCreated then
+        btnOpenSpamUi.Text = "UI SPAM: Created"
+        btnOpenSpamUi.BackgroundColor3 = Color3.fromRGB(45, 92, 165)
+    else
+        btnOpenSpamUi.Text = "Open UI SPAM"
+        btnOpenSpamUi.BackgroundColor3 = Color3.fromRGB(58, 66, 86)
+    end
+
+    if state.tiUiCreated then
+        btnOpenTiUi.Text = "UI TI: Created"
+        btnOpenTiUi.BackgroundColor3 = Color3.fromRGB(45, 92, 165)
+    else
+        btnOpenTiUi.Text = "Open UI TI"
+        btnOpenTiUi.BackgroundColor3 = Color3.fromRGB(58, 66, 86)
+    end
+
+    styleToggleButton(spamBtn, "SPAM", state.manualSpamActive)
+    styleToggleButton(tiBtn, "TI", state.triggerBotActive)
+    statusLabel.Text = string.format("P:%d | S:%d | %s", state.parryCount, state.spamCount, state.lastStatus)
+end
+
+btnAutoParry.MouseButton1Click:Connect(function()
+    state.autoParry = not state.autoParry
+    state.lastStatus = state.autoParry and "AutoParry (ON)" or "AutoParry (OFF)"
     refreshUi()
 end)
 
-closeSubBtn.MouseButton1Click:Connect(function()
-    state.subUiVisible = false
+btnAutoSpam.MouseButton1Click:Connect(function()
+    state.autoSpam = not state.autoSpam
+    state.lastStatus = state.autoSpam and "AutoSpam (ON)" or "AutoSpam (OFF)"
+    refreshUi()
+end)
+
+btnOpenSpamUi.MouseButton1Click:Connect(function()
+    createSpamUi()
+    refreshUi()
+end)
+
+btnOpenTiUi.MouseButton1Click:Connect(function()
+    createTiUi()
     refreshUi()
 end)
 
@@ -874,14 +864,14 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
     if state.destroyed then
         return
     end
-    if not state.autoParry and not state.autoSpam and not state.manualSpam and not state.triggerBot then
+    if not state.autoParry and not state.autoSpam and not state.manualSpamActive and not state.triggerBotActive then
         clashSpamAcc = 0
         manualSpamAcc = 0
         return
     end
 
-    -- 1) MSpam: fires every 0.01s when ticked ON in the separate UI
-    if state.manualSpam then
+    -- 1) Manual SPAM UI toggle (0.01s)
+    if state.manualSpamActive then
         manualSpamAcc += dt
         if manualSpamAcc >= SPAM_INTERVAL then
             manualSpamAcc -= SPAM_INTERVAL
@@ -944,10 +934,10 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         approachSpeed = math.max(0, vel:Dot(toMe.Unit))
     end
 
-    -- 2) Trigger Bot: fires immediately when ball targets & rushes toward player (any distance)
-    if state.triggerBot and not state.triggeredThisTurn and (approachSpeed > 6 or speed > 12) then
+    -- 2) TI (Trigger Bot) UI toggle: instant response as soon as ball rushes toward player
+    if state.triggerBotActive and not state.triggeredThisTurn and (approachSpeed > 6 or speed > 12) then
         if (os.clock() - state.lastTriggerClock) >= 0.08 then
-            local fired = pcall(fireParryOnce, "TRIG")
+            local fired = pcall(fireParryOnce, "TI")
             if fired then
                 state.triggeredThisTurn = true
                 state.parriedThisTurn = true
@@ -971,7 +961,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
 
     local dynamicRadius = computeDynamicParryRadius(approachSpeed, accel, ping)
 
-    -- 3) Auto Spam Parry (0.01s) during close-range duels
+    -- 3) Auto Spam (0.01s) during close-range clash
     local spamBallRange = math.clamp(16 + (speed * 0.06), 16, 28)
     local spamEnemyRange = math.clamp(22 + (speed * 0.06), 22, 34)
     local inSpamClash = state.autoSpam
@@ -1016,8 +1006,8 @@ local function destroyAll()
     state.destroyed = true
     state.autoParry = false
     state.autoSpam = false
-    state.manualSpam = false
-    state.triggerBot = false
+    state.manualSpamActive = false
+    state.triggerBotActive = false
     if hbConn then
         hbConn:Disconnect()
         hbConn = nil
@@ -1025,8 +1015,11 @@ local function destroyAll()
     if mainGui then
         mainGui:Destroy()
     end
-    if subGui then
-        subGui:Destroy()
+    if spamGui then
+        spamGui:Destroy()
+    end
+    if tiGui then
+        tiGui:Destroy()
     end
     if rawget(env, "AutoParryHub") == api then
         rawset(env, "AutoParryHub", nil)
@@ -1042,17 +1035,12 @@ api = {
         state.autoSpam = (v == true)
         refreshUi()
     end,
-    SetManualSpam = function(v)
-        state.manualSpam = (v == true)
+    OpenSpamUi = function()
+        createSpamUi()
         refreshUi()
     end,
-    SetTriggerBot = function(v)
-        state.triggerBot = (v == true)
-        state.triggeredThisTurn = false
-        refreshUi()
-    end,
-    SetSubUiVisible = function(v)
-        state.subUiVisible = (v == true)
+    OpenTiUi = function()
+        createTiUi()
         refreshUi()
     end,
     Destroy = destroyAll,
