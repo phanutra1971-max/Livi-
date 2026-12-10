@@ -16,7 +16,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
-local TeleportService = game:GetService("TeleportService")
+local Lighting = game:GetService("Lighting")
 
 local localPlayer = Players.LocalPlayer
 local playerGui = localPlayer:WaitForChild("PlayerGui")
@@ -34,6 +34,7 @@ local state = {
     autoParry = true,
     autoSpam = true,
     aimModeIndex = 1,
+    boostFps = false,
     spamUiCreated = false,
     tiUiCreated = false,
     manualSpamActive = false,
@@ -45,6 +46,9 @@ local state = {
     lastParryClock = 0,
     lastTriggerClock = 0,
     lastUiSyncClock = 0,
+    lastFallbackBallScan = 0,
+    cachedFallbackBallInst = nil,
+    cachedFallbackBallPart = nil,
     uiDirty = false,
     parryTimestamps = {},
     parriedThisTurn = false,
@@ -57,6 +61,7 @@ local state = {
     lastStatus = "Ready",
     cachedRefs = nil,
     lastRefCheck = 0,
+    fpsBackup = nil,
 }
 
 local function markUiDirty()
@@ -67,9 +72,10 @@ local function recordParryEvent()
     local now = os.clock()
     table.insert(state.parryTimestamps, now)
     local kept = {}
-    for _, t in ipairs(state.parryTimestamps) do
+    for i = 1, #state.parryTimestamps do
+        local t = state.parryTimestamps[i]
         if (now - t) <= SPAM_WINDOW then
-            table.insert(kept, t)
+            kept[#kept + 1] = t
         end
     end
     state.parryTimestamps = kept
@@ -78,12 +84,15 @@ end
 local function hasTwoParriesInWindow()
     local now = os.clock()
     local count = 0
-    for _, t in ipairs(state.parryTimestamps) do
-        if (now - t) <= SPAM_WINDOW then
+    for i = 1, #state.parryTimestamps do
+        if (now - state.parryTimestamps[i]) <= SPAM_WINDOW then
             count += 1
+            if count >= 2 then
+                return true
+            end
         end
     end
-    return count >= 2
+    return false
 end
 
 local function getAimMode()
@@ -379,7 +388,9 @@ local function getNearestAliveTargetPart()
     local nearestPart = nil
     local minDist = math.huge
 
-    for _, model in ipairs(alive:GetChildren()) do
+    local children = alive:GetChildren()
+    for i = 1, #children do
+        local model = children[i]
         if model:IsA("Model") and model.Name ~= localPlayer.Name then
             local hum = model:FindFirstChildOfClass("Humanoid")
             if not hum or hum.Health > 0 then
@@ -451,7 +462,9 @@ local function collectAliveTargets(camera)
     if not alive or not camera then
         return targets
     end
-    for _, child in ipairs(alive:GetChildren()) do
+    local children = alive:GetChildren()
+    for i = 1, #children do
+        local child = children[i]
         if child:IsA("Model") then
             local hrp = child:FindFirstChild("HumanoidRootPart")
             if hrp and hrp:IsA("BasePart") then
@@ -688,7 +701,9 @@ local function getRealBall(myPos)
     local bestFolderScore = math.huge
 
     if ballsFolder then
-        for _, inst in ipairs(ballsFolder:GetChildren()) do
+        local ballChildren = ballsFolder:GetChildren()
+        for i = 1, #ballChildren do
+            local inst = ballChildren[i]
             local part = extractBallPart(inst)
             if part and not part.Anchored then
                 local realAttr = inst:GetAttribute("realBall")
@@ -710,10 +725,22 @@ local function getRealBall(myPos)
         return bestFolderInst, bestFolderPart
     end
 
+    if state.cachedFallbackBallPart and state.cachedFallbackBallPart.Parent ~= nil and not state.cachedFallbackBallPart.Anchored then
+        return state.cachedFallbackBallInst, state.cachedFallbackBallPart
+    end
+
+    local now = os.clock()
+    if (now - state.lastFallbackBallScan) < 0.25 then
+        return nil, nil
+    end
+    state.lastFallbackBallScan = now
+
     local bestInst, bestPart = nil, nil
     local bestScore = math.huge
 
-    for _, desc in ipairs(Workspace:GetDescendants()) do
+    local descendants = Workspace:GetDescendants()
+    for i = 1, #descendants do
+        local desc = descendants[i]
         if desc:IsA("BasePart") and not desc.Anchored and not isPartInsideCharacter(desc) and desc.Size.Magnitude <= 20 then
             local parentObj = desc.Parent
             local hasRealFlag = (desc:GetAttribute("realBall") == true) or (parentObj and parentObj:GetAttribute("realBall") == true)
@@ -734,6 +761,8 @@ local function getRealBall(myPos)
         end
     end
 
+    state.cachedFallbackBallInst = bestInst
+    state.cachedFallbackBallPart = bestPart
     return bestInst, bestPart
 end
 
@@ -791,7 +820,9 @@ local function getNearestEnemyDistance(myPos)
         return math.huge
     end
     local minDist = math.huge
-    for _, model in ipairs(alive:GetChildren()) do
+    local children = alive:GetChildren()
+    for i = 1, #children do
+        local model = children[i]
         if model:IsA("Model") and model.Name ~= localPlayer.Name then
             local hrp = model:FindFirstChild("HumanoidRootPart")
             local hum = model:FindFirstChildOfClass("Humanoid")
@@ -835,22 +866,111 @@ local function computeFastParryRadius(dist, approachSpeed, speed, accel, ping, i
     return math.clamp(radius, 7.2, 95)
 end
 
-local function rejoinCurrentServer()
-    state.lastStatus = "Rejoining..."
-    markUiDirty()
-    local placeId = game.PlaceId
-    local jobId = game.JobId
-    local ok = pcall(function()
-        if jobId and jobId ~= "" then
-            TeleportService:TeleportToPlaceInstance(placeId, jobId, localPlayer)
-        else
-            TeleportService:Teleport(placeId, localPlayer)
-        end
-    end)
-    if not ok then
+local function applyBoostFps(enabled)
+    state.boostFps = (enabled == true)
+
+    if state.boostFps then
+        local backup = {
+            lighting = {
+                GlobalShadows = Lighting.GlobalShadows,
+                Brightness = Lighting.Brightness,
+                EnvironmentSpecularScale = Lighting.EnvironmentSpecularScale,
+                EnvironmentDiffuseScale = Lighting.EnvironmentDiffuseScale,
+            },
+            savedQuality = nil,
+            effects = {},
+            surfaces = {},
+        }
+
         pcall(function()
-            TeleportService:Teleport(placeId, localPlayer)
+            if UserSettings then
+                local gs = UserSettings():GetService("UserGameSettings")
+                if gs then
+                    backup.savedQuality = gs.SavedQualityLevel
+                    gs.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1
+                end
+            end
         end)
+
+        pcall(function()
+            Lighting.GlobalShadows = false
+            Lighting.EnvironmentSpecularScale = 0
+            Lighting.EnvironmentDiffuseScale = 0
+        end)
+
+        local desc = Workspace:GetDescendants()
+        for i = 1, #desc do
+            local obj = desc[i]
+            if obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam") then
+                local okEn, wasEn = pcall(function()
+                    return obj.Enabled
+                end)
+                if okEn then
+                    backup.effects[#backup.effects + 1] = { inst = obj, enabled = wasEn }
+                    pcall(function()
+                        obj.Enabled = false
+                    end)
+                end
+            elseif obj:IsA("Decal") or obj:IsA("Texture") then
+                local okTr, wasTr = pcall(function()
+                    return obj.Transparency
+                end)
+                if okTr then
+                    backup.surfaces[#backup.surfaces + 1] = { inst = obj, transparency = wasTr }
+                    pcall(function()
+                        obj.Transparency = 1
+                    end)
+                end
+            elseif obj:IsA("Explosion") then
+                pcall(function()
+                    obj.BlastPressure = 0
+                end)
+            end
+        end
+
+        state.fpsBackup = backup
+    else
+        local backup = state.fpsBackup
+        if backup then
+            if backup.lighting then
+                pcall(function()
+                    Lighting.GlobalShadows = backup.lighting.GlobalShadows
+                    Lighting.Brightness = backup.lighting.Brightness
+                    Lighting.EnvironmentSpecularScale = backup.lighting.EnvironmentSpecularScale
+                    Lighting.EnvironmentDiffuseScale = backup.lighting.EnvironmentDiffuseScale
+                end)
+            end
+
+            if backup.savedQuality ~= nil then
+                pcall(function()
+                    if UserSettings then
+                        local gs = UserSettings():GetService("UserGameSettings")
+                        if gs then
+                            gs.SavedQualityLevel = backup.savedQuality
+                        end
+                    end
+                end)
+            end
+
+            for i = 1, #backup.effects do
+                local item = backup.effects[i]
+                if item.inst and item.inst.Parent ~= nil then
+                    pcall(function()
+                        item.inst.Enabled = item.enabled
+                    end)
+                end
+            end
+
+            for i = 1, #backup.surfaces do
+                local item = backup.surfaces[i]
+                if item.inst and item.inst.Parent ~= nil then
+                    pcall(function()
+                        item.inst.Transparency = item.transparency
+                    end)
+                end
+            end
+        end
+        state.fpsBackup = nil
     end
 end
 
@@ -872,7 +992,8 @@ local function makeFrameDraggable(dragHandle, moveTarget, ignoreButtons)
         if not ignoreButtons then
             return false
         end
-        for _, b in ipairs(ignoreButtons) do
+        for i = 1, #ignoreButtons do
+            local b = ignoreButtons[i]
             if b and (inst == b or inst:IsDescendantOf(b)) then
                 return true
             end
@@ -1138,7 +1259,7 @@ mainGui.Parent = playerGui
 
 mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainFrame"
-mainFrame.Size = UDim2.fromOffset(276, 306)
+mainFrame.Size = UDim2.fromOffset(276, 274)
 mainFrame.Position = UDim2.new(0.5, -138, 0.08, 0)
 mainFrame.BackgroundColor3 = Color3.fromRGB(20, 24, 34)
 mainFrame.BorderSizePixel = 0
@@ -1219,14 +1340,13 @@ end
 local btnAutoParry = makeMainButton(40)
 local btnAutoSpam = makeMainButton(74)
 local btnAimMode = makeMainButton(108)
-local btnRejoin = makeMainButton(142)
+local btnBoostFps = makeMainButton(142)
 local btnOpenSpamUi = makeMainButton(176)
 local btnOpenTiUi = makeMainButton(210)
-local btnTogglePanel = makeMainButton(244)
 
 local statusLabel = Instance.new("TextLabel")
 statusLabel.Size = UDim2.new(1, -24, 0, 24)
-statusLabel.Position = UDim2.fromOffset(12, 278)
+statusLabel.Position = UDim2.fromOffset(12, 246)
 statusLabel.BackgroundTransparency = 1
 statusLabel.TextColor3 = Color3.fromRGB(185, 200, 225)
 statusLabel.Font = Enum.Font.GothamMedium
@@ -1267,8 +1387,13 @@ local function refreshUi()
     btnAimMode.Text = string.format("Aim / Curve: %s", getAimMode())
     setButtonGradient(btnAimMode, Color3.fromRGB(128, 72, 218), Color3.fromRGB(78, 40, 148))
 
-    btnRejoin.Text = "Rejoin Room"
-    setButtonGradient(btnRejoin, Color3.fromRGB(218, 125, 36), Color3.fromRGB(154, 78, 18))
+    if state.boostFps then
+        btnBoostFps.Text = "Boost FPS (ON)"
+        setButtonGradient(btnBoostFps, Color3.fromRGB(40, 192, 108), Color3.fromRGB(22, 128, 68))
+    else
+        btnBoostFps.Text = "Boost FPS (OFF)"
+        setButtonGradient(btnBoostFps, Color3.fromRGB(56, 68, 96), Color3.fromRGB(36, 44, 64))
+    end
 
     if state.spamUiCreated then
         btnOpenSpamUi.Text = "UI SPAM: Created"
@@ -1285,9 +1410,6 @@ local function refreshUi()
         btnOpenTiUi.Text = "Open UI TI"
         setButtonGradient(btnOpenTiUi, Color3.fromRGB(56, 68, 96), Color3.fromRGB(36, 44, 64))
     end
-
-    btnTogglePanel.Text = "Hide Hub UI (Reopen Top-Left)"
-    setButtonGradient(btnTogglePanel, Color3.fromRGB(72, 86, 122), Color3.fromRGB(44, 54, 80))
 
     styleToggleButton(spamBtn, "SPAM", state.manualSpamActive)
     styleToggleButton(tiBtn, "TI", state.triggerBotActive)
@@ -1315,8 +1437,9 @@ btnAimMode.MouseButton1Click:Connect(function()
     refreshUi()
 end)
 
-btnRejoin.MouseButton1Click:Connect(function()
-    rejoinCurrentServer()
+btnBoostFps.MouseButton1Click:Connect(function()
+    applyBoostFps(not state.boostFps)
+    state.lastStatus = state.boostFps and "Boost FPS (ON)" or "Boost FPS (OFF)"
     refreshUi()
 end)
 
@@ -1328,10 +1451,6 @@ end)
 btnOpenTiUi.MouseButton1Click:Connect(function()
     createTiUi()
     refreshUi()
-end)
-
-btnTogglePanel.MouseButton1Click:Connect(function()
-    setHubVisible(false)
 end)
 
 local clashSpamAcc = 0
@@ -1469,7 +1588,6 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
     state.lastVelMag = speed
     state.lastDist = dist
 
-    local enemyDist = getNearestEnemyDistance(myPos)
     local ping = 0.05
     pcall(function()
         ping = localPlayer:GetNetworkPing()
@@ -1487,12 +1605,13 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
     )
     state.lastRadius = dynamicRadius
 
-    local enemyNearby = (enemyDist <= SPAM_ENEMY_PROXIMITY)
-    local spamBallRange = math.clamp(22 + (speed * 0.09), 22, 40)
-    local inSpamClash = state.autoSpam
-        and enemyNearby
-        and hasTwoParriesInWindow()
-        and (dist <= spamBallRange)
+    local inSpamClash = false
+    if state.autoSpam and hasTwoParriesInWindow() then
+        local spamBallRange = math.clamp(22 + (speed * 0.09), 22, 40)
+        if dist <= spamBallRange and getNearestEnemyDistance(myPos) <= SPAM_ENEMY_PROXIMITY then
+            inSpamClash = true
+        end
+    end
 
     if inSpamClash then
         clashSpamAcc += dt
@@ -1537,6 +1656,9 @@ local function destroyAll()
     state.autoSpam = false
     state.manualSpamActive = false
     state.triggerBotActive = false
+    if state.boostFps then
+        applyBoostFps(false)
+    end
     if hbConn then
         hbConn:Disconnect()
         hbConn = nil
@@ -1576,7 +1698,10 @@ api = {
             end
         end
     end,
-    Rejoin = rejoinCurrentServer,
+    SetBoostFps = function(v)
+        applyBoostFps(v)
+        refreshUi()
+    end,
     SetVisible = function(v)
         setHubVisible(v)
     end,
