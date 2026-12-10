@@ -22,17 +22,21 @@ local playerGui = localPlayer:WaitForChild("PlayerGui")
 
 local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
-local SPAM_INTERVAL = 0
+local SPAM_INTERVAL = 0.01
 
 local state = {
     autoParry = true,
-    autoSpam = true,
+    autoSpam = false,
+    manualSpam = false,
+    triggerBot = false,
     destroyed = false,
     parryCount = 0,
     spamCount = 0,
     lastParryClock = 0,
+    lastTriggerClock = 0,
     lastBallId = nil,
     parriedThisTurn = false,
+    triggeredThisTurn = false,
     lastApproachSpeed = 0,
     lastStatus = "Ready",
     cachedRefs = nil,
@@ -477,7 +481,7 @@ local function fireParryOnce(modeLabel)
         rawset(refs.boxK1, k1Idx or 4, newK1)
         rawset(refs.boxK2, k2Idx or 4, r32)
         state.lastParryClock = os.clock()
-        if modeLabel == "SPAM" then
+        if modeLabel == "SPAM" or modeLabel == "MAN_SPAM" then
             state.spamCount += 1
         else
             state.parryCount += 1
@@ -576,7 +580,6 @@ local function isTargetingMe(ballInst, ballPart, ballPos, vel, myPos)
         return targetName == localPlayer.Name
     end
 
-    -- Fallback: check if ball velocity is aimed toward player
     local speed = vel.Magnitude
     if speed > 4 then
         local toMe = myPos - ballPos
@@ -609,16 +612,17 @@ local function getNearestEnemyDistance(myPos)
     return minDist
 end
 
--- Dynamic Parry Radius (wider when fast, tighter when slow)
+-- Tighter radius on slow balls, wider on fast balls
 local function computeDynamicParryRadius(approachSpeed, accel, ping)
-    local speedFactor = approachSpeed * 0.21
-    local accelLead = math.max(0, accel) * 0.045
-    local pingLead = approachSpeed * math.clamp(ping, 0.01, 0.35) * 1.15
-    local radius = 10.0 + speedFactor + accelLead + pingLead
-    return math.clamp(radius, 10.0, 95)
+    local clampedPing = math.clamp(ping, 0.01, 0.25)
+    local speedFactor = math.max(0, approachSpeed - 18) * 0.16
+    local accelLead = math.max(0, accel) * 0.025
+    local pingLead = approachSpeed * clampedPing * 0.85
+    local radius = 7.5 + speedFactor + accelLead + pingLead
+    return math.clamp(radius, 7.5, 88)
 end
 
--- Build Clean Toggle UI
+-- Build Checkbox / Tick UI
 local oldGui = playerGui:FindFirstChild("AutoParryHubGui")
 if oldGui then
     oldGui:Destroy()
@@ -632,8 +636,8 @@ screenGui.Parent = playerGui
 
 local frame = Instance.new("Frame")
 frame.Name = "MainFrame"
-frame.Size = UDim2.fromOffset(240, 146)
-frame.Position = UDim2.new(0.5, -120, 0.14, 0)
+frame.Size = UDim2.fromOffset(252, 224)
+frame.Position = UDim2.new(0.5, -126, 0.14, 0)
 frame.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
 frame.BorderSizePixel = 0
 frame.Active = true
@@ -653,35 +657,108 @@ local title = Instance.new("TextLabel")
 title.Size = UDim2.new(1, -20, 0, 24)
 title.Position = UDim2.fromOffset(10, 6)
 title.BackgroundTransparency = 1
-title.Text = "AUTO PARRY + SPAM"
+title.Text = "PARRY & TRIGGER HUB"
 title.TextColor3 = Color3.fromRGB(235, 240, 250)
 title.Font = Enum.Font.GothamBold
 title.TextSize = 13
 title.TextXAlignment = Enum.TextXAlignment.Left
 title.Parent = frame
 
-local function makeToggleBtn(yPos)
-    local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(1, -20, 0, 36)
-    btn.Position = UDim2.fromOffset(10, yPos)
-    btn.BorderSizePixel = 0
-    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
-    btn.Font = Enum.Font.GothamBold
-    btn.TextSize = 13
-    btn.Parent = frame
+local function makeTickRow(yPos, labelText, getCheckedFn, onToggleFn)
+    local row = Instance.new("TextButton")
+    row.Size = UDim2.new(1, -20, 0, 34)
+    row.Position = UDim2.fromOffset(10, yPos)
+    row.BackgroundColor3 = Color3.fromRGB(30, 33, 42)
+    row.BorderSizePixel = 0
+    row.Text = ""
+    row.Parent = frame
 
-    local c = Instance.new("UICorner")
-    c.CornerRadius = UDim.new(0, 8)
-    c.Parent = btn
-    return btn
+    local rowCorner = Instance.new("UICorner")
+    rowCorner.CornerRadius = UDim.new(0, 8)
+    rowCorner.Parent = row
+
+    local box = Instance.new("Frame")
+    box.Size = UDim2.fromOffset(22, 22)
+    box.Position = UDim2.new(1, -30, 0.5, -11)
+    box.BackgroundColor3 = Color3.fromRGB(165, 45, 55)
+    box.BorderSizePixel = 0
+    box.Parent = row
+
+    local boxCorner = Instance.new("UICorner")
+    boxCorner.CornerRadius = UDim.new(0, 5)
+    boxCorner.Parent = box
+
+    local tickMark = Instance.new("TextLabel")
+    tickMark.Size = UDim2.fromScale(1, 1)
+    tickMark.BackgroundTransparency = 1
+    tickMark.Text = ""
+    tickMark.TextColor3 = Color3.fromRGB(255, 255, 255)
+    tickMark.Font = Enum.Font.GothamBold
+    tickMark.TextSize = 14
+    tickMark.Parent = box
+
+    local textLbl = Instance.new("TextLabel")
+    textLbl.Size = UDim2.new(1, -44, 1, 0)
+    textLbl.Position = UDim2.fromOffset(10, 0)
+    textLbl.BackgroundTransparency = 1
+    textLbl.Text = labelText
+    textLbl.TextColor3 = Color3.fromRGB(235, 240, 250)
+    textLbl.Font = Enum.Font.GothamSemibold
+    textLbl.TextSize = 12
+    textLbl.TextXAlignment = Enum.TextXAlignment.Left
+    textLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    textLbl.Parent = row
+
+    row.MouseButton1Click:Connect(function()
+        onToggleFn()
+    end)
+
+    return function()
+        local checked = getCheckedFn() == true
+        if checked then
+            box.BackgroundColor3 = Color3.fromRGB(35, 155, 85)
+            tickMark.Text = "✓"
+            row.BackgroundColor3 = Color3.fromRGB(26, 44, 35)
+        else
+            box.BackgroundColor3 = Color3.fromRGB(165, 45, 55)
+            tickMark.Text = ""
+            row.BackgroundColor3 = Color3.fromRGB(30, 33, 42)
+        end
+    end
 end
 
-local btnAutoParry = makeToggleBtn(34)
-local btnAutoSpam = makeToggleBtn(76)
+local refreshAutoParryTick = makeTickRow(34, "Auto Parry (Smart)", function()
+    return state.autoParry
+end, function()
+    state.autoParry = not state.autoParry
+    state.lastStatus = state.autoParry and "AutoParry ON" or "AutoParry OFF"
+end)
+
+local refreshAutoSpamTick = makeTickRow(72, "Auto Spam (Clash 0.01s)", function()
+    return state.autoSpam
+end, function()
+    state.autoSpam = not state.autoSpam
+    state.lastStatus = state.autoSpam and "AutoSpam ON" or "AutoSpam OFF"
+end)
+
+local refreshManualSpamTick = makeTickRow(110, "Manual Spam (0.01s)", function()
+    return state.manualSpam
+end, function()
+    state.manualSpam = not state.manualSpam
+    state.lastStatus = state.manualSpam and "ManualSpam ON" or "ManualSpam OFF"
+end)
+
+local refreshTriggerBotTick = makeTickRow(148, "Trigger Bot (Instant)", function()
+    return state.triggerBot
+end, function()
+    state.triggerBot = not state.triggerBot
+    state.triggeredThisTurn = false
+    state.lastStatus = state.triggerBot and "TriggerBot ON" or "TriggerBot OFF"
+end)
 
 local statusLabel = Instance.new("TextLabel")
 statusLabel.Size = UDim2.new(1, -20, 0, 24)
-statusLabel.Position = UDim2.fromOffset(10, 116)
+statusLabel.Position = UDim2.fromOffset(10, 190)
 statusLabel.BackgroundTransparency = 1
 statusLabel.TextColor3 = Color3.fromRGB(175, 185, 200)
 statusLabel.Font = Enum.Font.Gotham
@@ -691,64 +768,59 @@ statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
 statusLabel.Parent = frame
 
 local function refreshUi()
-    if state.autoParry then
-        btnAutoParry.Text = "Auto Parry: ON (Smart)"
-        btnAutoParry.BackgroundColor3 = Color3.fromRGB(35, 155, 85)
-    else
-        btnAutoParry.Text = "Auto Parry: OFF"
-        btnAutoParry.BackgroundColor3 = Color3.fromRGB(165, 45, 55)
-    end
-
-    if state.autoSpam then
-        btnAutoSpam.Text = "Auto Spam: ON (0.01s)"
-        btnAutoSpam.BackgroundColor3 = Color3.fromRGB(35, 155, 85)
-    else
-        btnAutoSpam.Text = "Auto Spam: OFF"
-        btnAutoSpam.BackgroundColor3 = Color3.fromRGB(165, 45, 55)
-    end
-
+    refreshAutoParryTick()
+    refreshAutoSpamTick()
+    refreshManualSpamTick()
+    refreshTriggerBotTick()
     statusLabel.Text = string.format("P:%d | S:%d | %s", state.parryCount, state.spamCount, state.lastStatus)
 end
 
-btnAutoParry.MouseButton1Click:Connect(function()
-    state.autoParry = not state.autoParry
-    state.lastStatus = state.autoParry and "AutoParry ON" or "AutoParry OFF"
-    refreshUi()
-end)
-
-btnAutoSpam.MouseButton1Click:Connect(function()
-    state.autoSpam = not state.autoSpam
-    state.lastStatus = state.autoSpam and "AutoSpam ON" or "AutoSpam OFF"
-    refreshUi()
-end)
-
 -- Main Loop
-local spamAcc = 0
+local clashSpamAcc = 0
+local manualSpamAcc = 0
 local wasTargeted = false
 
 local hbConn = RunService.Heartbeat:Connect(function(dt)
     if state.destroyed then
         return
     end
-    if not state.autoParry and not state.autoSpam then
-        spamAcc = 0
+    if not state.autoParry and not state.autoSpam and not state.manualSpam and not state.triggerBot then
+        clashSpamAcc = 0
+        manualSpamAcc = 0
         return
+    end
+
+    -- 1) Manual Spam: fires continuously every 0.01s whenever ticked ON
+    if state.manualSpam then
+        manualSpamAcc += dt
+        if manualSpamAcc >= SPAM_INTERVAL then
+            manualSpamAcc -= SPAM_INTERVAL
+            if manualSpamAcc >= SPAM_INTERVAL then
+                manualSpamAcc = 0
+            end
+            pcall(fireParryOnce, "MAN_SPAM")
+            refreshUi()
+        end
+    else
+        manualSpamAcc = 0
     end
 
     local myHrp = getMyHRP()
     if not myHrp or not isPlayerAlive() then
-        spamAcc = 0
+        clashSpamAcc = 0
         wasTargeted = false
         state.parriedThisTurn = false
+        state.triggeredThisTurn = false
         state.lastApproachSpeed = 0
         return
     end
 
     local ballInst, ballPart = getRealBall()
     if not ballPart then
-        spamAcc = 0
+        clashSpamAcc = 0
         wasTargeted = false
         state.parriedThisTurn = false
+        state.triggeredThisTurn = false
         state.lastApproachSpeed = 0
         return
     end
@@ -762,9 +834,10 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
 
     local targeted = isTargetingMe(ballInst, ballPart, ballPos, vel, myPos)
     if not targeted then
-        spamAcc = 0
+        clashSpamAcc = 0
         wasTargeted = false
         state.parriedThisTurn = false
+        state.triggeredThisTurn = false
         state.lastApproachSpeed = 0
         return
     end
@@ -772,12 +845,26 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
     if not wasTargeted then
         wasTargeted = true
         state.parriedThisTurn = false
+        state.triggeredThisTurn = false
         state.lastApproachSpeed = 0
     end
 
     local approachSpeed = 0
     if dist > 0.001 and speed > 0.1 then
         approachSpeed = math.max(0, vel:Dot(toMe.Unit))
+    end
+
+    -- 2) Trigger Bot: fires immediately as soon as ball targets & rushes toward player (any distance)
+    if state.triggerBot and not state.triggeredThisTurn and (approachSpeed > 6 or speed > 12) then
+        if (os.clock() - state.lastTriggerClock) >= 0.08 then
+            local fired = pcall(fireParryOnce, "TRIG")
+            if fired then
+                state.triggeredThisTurn = true
+                state.parriedThisTurn = true
+                state.lastTriggerClock = os.clock()
+            end
+            refreshUi()
+        end
     end
 
     local accel = 0
@@ -794,38 +881,32 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
 
     local dynamicRadius = computeDynamicParryRadius(approachSpeed, accel, ping)
 
-    -- 1) Auto Spam Parry (0.01s) during close-range duels
-    local spamBallRange = math.clamp(18 + (speed * 0.07), 18, 32)
-    local spamEnemyRange = math.clamp(24 + (speed * 0.07), 24, 38)
+    -- 3) Auto Spam Parry (0.01s) during close-range duels
+    local spamBallRange = math.clamp(16 + (speed * 0.06), 16, 28)
+    local spamEnemyRange = math.clamp(22 + (speed * 0.06), 22, 34)
     local inSpamClash = state.autoSpam
-        and (dist <= spamBallRange and enemyDist <= spamEnemyRange and speed >= 28)
+        and (dist <= spamBallRange and enemyDist <= spamEnemyRange and speed >= 30)
 
     if inSpamClash then
-        spamAcc += dt
-        if spamAcc >= SPAM_INTERVAL then
-            spamAcc -= SPAM_INTERVAL
-            if spamAcc >= SPAM_INTERVAL then
-                spamAcc = 0
+        clashSpamAcc += dt
+        if clashSpamAcc >= SPAM_INTERVAL then
+            clashSpamAcc -= SPAM_INTERVAL
+            if clashSpamAcc >= SPAM_INTERVAL then
+                clashSpamAcc = 0
             end
             pcall(fireParryOnce, "SPAM")
             refreshUi()
         end
         return
     else
-        spamAcc = 0
+        clashSpamAcc = 0
     end
 
-    -- 2) Smart Auto Parry: combines speed-scaled radius + time-to-impact window
+    -- 4) Smart Auto Parry
     if state.autoParry and not state.parriedThisTurn and approachSpeed > 1 then
-        local timeToImpact = dist / approachSpeed
-        local targetWindow = math.clamp(0.22 + (ping * 1.1), 0.18, 0.55)
-        local predictedDist = math.max(0, dist - (approachSpeed * math.clamp(ping, 0.01, 0.25)))
+        local predictedDist = math.max(0, dist - (approachSpeed * math.clamp(ping, 0.01, 0.22)))
 
-        local shouldParry = (dist <= dynamicRadius)
-            or (predictedDist <= (dynamicRadius * 0.92))
-            or (timeToImpact <= targetWindow and dist <= (dynamicRadius * 1.15))
-
-        if shouldParry then
+        if dist <= dynamicRadius or predictedDist <= (dynamicRadius * 0.90) then
             local cooldownPassed = (os.clock() - state.lastParryClock) >= 0.13
             if cooldownPassed then
                 local fired = pcall(fireParryOnce, string.format("PARRY(R:%.0f)", dynamicRadius))
@@ -845,6 +926,8 @@ local function destroyAll()
     state.destroyed = true
     state.autoParry = false
     state.autoSpam = false
+    state.manualSpam = false
+    state.triggerBot = false
     if hbConn then
         hbConn:Disconnect()
         hbConn = nil
@@ -864,6 +947,15 @@ api = {
     end,
     SetAutoSpam = function(v)
         state.autoSpam = (v == true)
+        refreshUi()
+    end,
+    SetManualSpam = function(v)
+        state.manualSpam = (v == true)
+        refreshUi()
+    end,
+    SetTriggerBot = function(v)
+        state.triggerBot = (v == true)
+        state.triggeredThisTurn = false
         refreshUi()
     end,
     Destroy = destroyAll,
