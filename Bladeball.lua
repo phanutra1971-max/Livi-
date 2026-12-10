@@ -27,6 +27,8 @@ local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
 local SPAM_INTERVAL = 0
 local PARRY_COOLDOWN = 0.04
+local SPAM_WINDOW = 0.125
+local SPAM_ENEMY_PROXIMITY = 30
 
 local AIM_MODES = { "Camera", "Up", "Back", "Left", "Right", "Random" }
 
@@ -43,6 +45,7 @@ local state = {
     spamCount = 0,
     lastParryClock = 0,
     lastTriggerClock = 0,
+    parryTimestamps = {},
     parriedThisTurn = false,
     triggeredThisTurn = false,
     lastApproachSpeed = 0,
@@ -52,6 +55,29 @@ local state = {
     cachedRefs = nil,
     lastRefCheck = 0,
 }
+
+local function recordParryEvent()
+    local now = os.clock()
+    table.insert(state.parryTimestamps, now)
+    local kept = {}
+    for _, t in ipairs(state.parryTimestamps) do
+        if (now - t) <= SPAM_WINDOW then
+            table.insert(kept, t)
+        end
+    end
+    state.parryTimestamps = kept
+end
+
+local function hasTwoParriesInWindow()
+    local now = os.clock()
+    local count = 0
+    for _, t in ipairs(state.parryTimestamps) do
+        if (now - t) <= SPAM_WINDOW then
+            count += 1
+        end
+    end
+    return count >= 2
+end
 
 local function getAimMode()
     return AIM_MODES[state.aimModeIndex] or "Camera"
@@ -397,7 +423,7 @@ local function syncBir(refs)
     end)
 end
 
-local function fireParryOnce(modeLabel)
+local function fireParryOnce(modeLabel, countAsParryEvent)
     local refs = resolveRefs(false) or resolveRefs(true)
     if not refs then
         state.lastStatus = "Waiting PRY..."
@@ -551,6 +577,9 @@ local function fireParryOnce(modeLabel)
             state.spamCount += 1
         else
             state.parryCount += 1
+            if countAsParryEvent ~= false then
+                recordParryEvent()
+            end
         end
         state.lastStatus = string.format("%s[%s] | #%d", modeLabel, getAimMode(), nextSeq)
         syncBir(refs)
@@ -560,7 +589,7 @@ local function fireParryOnce(modeLabel)
     return false
 end
 
--- Ball & Target Helpers (supports BOTH real match balls AND any Training ball name)
+-- Ball & Target Helpers
 local function getMyHRP()
     local char = localPlayer.Character
     if not char then
@@ -601,7 +630,6 @@ local function isAnyBallCandidate(obj, part)
         return false
     end
 
-    -- 1) Real match ball attributes / names
     local objName = tostring(obj and obj.Name or "")
     local partName = tostring(part.Name)
     if (obj and obj:GetAttribute("realBall") ~= nil) or part:GetAttribute("realBall") ~= nil then
@@ -614,8 +642,6 @@ local function isAnyBallCandidate(obj, part)
     if string.find(string.lower(objName), "ball", 1, true) or string.find(string.lower(partName), "ball", 1, true) then
         return true
     end
-
-    -- 2) Training ball: numeric random names (e.g., "695", "1042") or Sphere Part shape
     if tonumber(objName) ~= nil or tonumber(partName) ~= nil then
         return true
     end
@@ -634,7 +660,6 @@ local function getRealBall(myPos)
     local bestFolderInst, bestFolderPart = nil, nil
     local bestFolderScore = math.huge
 
-    -- Priority 1: Check Workspace.Balls (covers all match balls & any ball stored inside Balls folder regardless of name)
     if ballsFolder then
         for _, inst in ipairs(ballsFolder:GetChildren()) do
             local part = extractBallPart(inst)
@@ -658,7 +683,6 @@ local function getRealBall(myPos)
         return bestFolderInst, bestFolderPart
     end
 
-    -- Priority 2: Scan Workspace for Training balls (any numeric ID name, Sphere part, or moving ball near player)
     local bestInst, bestPart = nil, nil
     local bestScore = math.huge
 
@@ -671,7 +695,6 @@ local function getRealBall(myPos)
                     local velMag = desc.AssemblyLinearVelocity.Magnitude
                     local hasTargetAttr = (desc:GetAttribute("target") ~= nil or desc:GetAttribute("Target") ~= nil)
                         or (parentObj and (parentObj:GetAttribute("target") ~= nil or parentObj:GetAttribute("Target") ~= nil))
-                    -- Prefer moving balls / balls with target attribute / closest to player
                     local score = dist - (hasTargetAttr and 300 or 0) - (velMag > 2 and 120 or 0)
                     if score < bestScore then
                         bestScore = score
@@ -1160,7 +1183,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
             if manualSpamAcc >= SPAM_INTERVAL then
                 manualSpamAcc = 0
             end
-            pcall(fireParryOnce, "MSPAM")
+            pcall(fireParryOnce, "MSPAM", false)
             refreshUi()
         end
     else
@@ -1239,7 +1262,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
 
     if state.triggerBotActive and not state.triggeredThisTurn and (effectiveApproach > 4 or speed > 10) then
         if (os.clock() - state.lastTriggerClock) >= 0.04 then
-            local fired = pcall(fireParryOnce, "TI")
+            local fired = pcall(fireParryOnce, "TI", true)
             if fired then
                 state.triggeredThisTurn = true
                 state.parriedThisTurn = true
@@ -1264,10 +1287,13 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
 
     local dynamicRadius = computeAggressiveParryRadius(dist, effectiveApproach, accel, ping, isHighDrop, dropSpeed)
 
+    -- Gate Auto Spam: requires nearby enemy AND at least 2 parries within 0.15s
+    local enemyNearby = (enemyDist <= SPAM_ENEMY_PROXIMITY)
     local spamBallRange = math.clamp(24 + (speed * 0.09), 24, 42)
-    local spamEnemyRange = math.clamp(28 + (speed * 0.08), 28, 44)
     local inSpamClash = state.autoSpam
-        and (dist <= spamBallRange and (enemyDist <= spamEnemyRange or enemyDist == math.huge) and (speed >= 22 or dropSpeed >= 22))
+        and enemyNearby
+        and hasTwoParriesInWindow()
+        and (dist <= spamBallRange)
 
     if inSpamClash then
         clashSpamAcc += dt
@@ -1276,7 +1302,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
             if clashSpamAcc >= SPAM_INTERVAL then
                 clashSpamAcc = 0
             end
-            pcall(fireParryOnce, "SPAM")
+            pcall(fireParryOnce, "SPAM", false)
             refreshUi()
         end
         return
@@ -1291,7 +1317,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         if dist <= dynamicRadius or predictedDist <= (dynamicRadius * 0.95) or dropTrigger then
             local cooldownPassed = (os.clock() - state.lastParryClock) >= PARRY_COOLDOWN
             if cooldownPassed then
-                local fired = pcall(fireParryOnce, isHighDrop and "DROP_PARRY" or string.format("PARRY(R:%.0f)", dynamicRadius))
+                local fired = pcall(fireParryOnce, isHighDrop and "DROP_PARRY" or string.format("PARRY(R:%.0f)", dynamicRadius), true)
                 if fired then
                     state.parriedThisTurn = true
                 end
