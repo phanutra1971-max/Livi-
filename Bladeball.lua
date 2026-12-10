@@ -25,12 +25,12 @@ local BG_TRANSPARENCY = 0.55
 
 local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
-local SPAM_INTERVAL = 0
-local PARRY_COOLDOWN = 0.04
+local SPAM_INTERVAL = 0.008
+local PARRY_COOLDOWN = 0.032
 local SPAM_WINDOW = 0.15
-local SPAM_ENEMY_PROXIMITY = 20
+local SPAM_ENEMY_PROXIMITY = 25
 
-local AIM_MODES = { "Camera", "Up", "Back", "Left", "Right", "Random" }
+local AIM_MODES = { "Camera", "Straight", "Up", "Back", "Left", "Right", "Random" }
 
 local state = {
     autoParry = true,
@@ -347,16 +347,83 @@ local function getMouseVec(camera)
     return { 0, 0 }
 end
 
+local function getMyHRP()
+    local char = localPlayer.Character
+    if not char then
+        return nil
+    end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hrp and hrp:IsA("BasePart") and (not hum or hum.Health > 0) then
+        return hrp
+    end
+    return nil
+end
+
+-- Find the nearest alive target part (HRP or Head) excluding local player
+local function getNearestAliveTargetPart()
+    local myHrp = getMyHRP()
+    local originPos = myHrp and myHrp.Position or (Workspace.CurrentCamera and Workspace.CurrentCamera.CFrame.Position)
+    if not originPos then
+        return nil
+    end
+
+    local alive = Workspace:FindFirstChild("Alive")
+    if not alive then
+        return nil
+    end
+
+    local nearestPart = nil
+    local minDist = math.huge
+
+    for _, model in ipairs(alive:GetChildren()) do
+        if model:IsA("Model") and model.Name ~= localPlayer.Name then
+            local hum = model:FindFirstChildOfClass("Humanoid")
+            if not hum or hum.Health > 0 then
+                local part = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Head")
+                if part and part:IsA("BasePart") then
+                    local dist = (part.Position - originPos).Magnitude
+                    if dist < minDist then
+                        minDist = dist
+                        nearestPart = part
+                    end
+                end
+            end
+        end
+    end
+
+    return nearestPart
+end
+
 local function getDeflectedCamCFrame(baseCF)
     local mode = getAimMode()
     if mode == "Camera" then
         return baseCF
     end
 
+    if mode == "Straight" then
+        local targetPart = getNearestAliveTargetPart()
+        if targetPart then
+            local originPos = baseCF.Position
+            local goalPos = targetPart.Position
+            if (goalPos - originPos).Magnitude > 0.05 then
+                return CFrame.lookAt(originPos, goalPos)
+            end
+        end
+        return baseCF
+    end
+
     local chosen = mode
     if chosen == "Random" then
-        local pool = { "Up", "Back", "Left", "Right" }
+        local pool = { "Straight", "Up", "Back", "Left", "Right" }
         chosen = pool[math.random(1, #pool)]
+        if chosen == "Straight" then
+            local targetPart = getNearestAliveTargetPart()
+            if targetPart and (targetPart.Position - baseCF.Position).Magnitude > 0.05 then
+                return CFrame.lookAt(baseCF.Position, targetPart.Position)
+            end
+            return baseCF
+        end
     end
 
     local pos = baseCF.Position
@@ -592,19 +659,6 @@ local function fireParryOnce(modeLabel, countAsParryEvent)
     return false
 end
 
-local function getMyHRP()
-    local char = localPlayer.Character
-    if not char then
-        return nil
-    end
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    if hrp and hrp:IsA("BasePart") and (not hum or hum.Health > 0) then
-        return hrp
-    end
-    return nil
-end
-
 local function extractBallPart(inst)
     if inst:IsA("BasePart") then
         return inst
@@ -622,7 +676,6 @@ local function isPartInsideCharacter(part)
     return model:FindFirstChildOfClass("Humanoid") ~= nil
 end
 
--- Get active match ball; prioritize Workspace.Balls and strict ball attributes to avoid false triggers
 local function getRealBall(myPos)
     local ballsFolder = Workspace:FindFirstChild("Balls")
     local bestFolderInst, bestFolderPart = nil, nil
@@ -747,7 +800,6 @@ local function getNearestEnemyDistance(myPos)
     return minDist
 end
 
--- Balanced continuous parry radius so it catches fast balls without firing prematurely
 local function computeFastParryRadius(dist, approachSpeed, speed, accel, ping, isHighDrop, dropSpeed, speedSurge)
     local clampedPing = math.clamp(ping, 0.005, 0.28)
     local effectiveSpeed = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.90) or approachSpeed)
@@ -819,7 +871,6 @@ local function applyBackgroundImage(container, cornerRadius)
     end
 end
 
--- Frame/header drag helper
 local function makeFrameDraggable(dragHandle, moveTarget, ignoreButtons)
     local activeInput = nil
     local dragStart = nil
@@ -878,7 +929,6 @@ local function makeFrameDraggable(dragHandle, moveTarget, ignoreButtons)
     end)
 end
 
--- Dedicated button drag + click handler so SPAM and TI buttons drag smoothly on mouse & touch
 local function attachButtonDragAndClick(btn, onToggleClick)
     local activeInput = nil
     local pressPos = nil
