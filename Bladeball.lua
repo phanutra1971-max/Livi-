@@ -20,14 +20,13 @@ local Workspace = game:GetService("Workspace")
 local localPlayer = Players.LocalPlayer
 local playerGui = localPlayer:WaitForChild("PlayerGui")
 
--- ใส่ Roblox Asset ID ("rbxassetid://...") หรือ getcustomasset("bg.png")
--- หมายเหตุ: ลิงก์หน้าเว็บ https://pin.it/... ใส่ตรงๆ ไม่ได้ ต้องอัปโหลดภาพหรือใช้ custom asset ก่อนครับ
 local BG_IMAGE = "rbxassetid://6675147490"
-local BG_TRANSPARENCY = 0.72
+local BG_TRANSPARENCY = 0.65
 
 local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
 local SPAM_INTERVAL = 0
+local PARRY_COOLDOWN = 0.045
 
 local state = {
     autoParry = true,
@@ -44,8 +43,11 @@ local state = {
     parriedThisTurn = false,
     triggeredThisTurn = false,
     lastApproachSpeed = 0,
+    lastDist = math.huge,
+    lastBallRef = nil,
     lastStatus = "Ready",
     cachedRefs = nil,
+    lastRefCheck = 0,
 }
 
 local function typeSafe(v)
@@ -187,10 +189,23 @@ local function findU5Table(u5Fn)
 end
 
 local function resolveRefs(force)
+    local now = os.clock()
     if not force and state.cachedRefs then
         local c = state.cachedRefs
         if c.u5Tbl and c.pryMod and c.pryMod.Parent ~= nil then
-            return c
+            if (now - state.lastRefCheck) > 2.5 then
+                state.lastRefCheck = now
+                local _, seqIdx = readBox(c.boxSeq)
+                local k1Buf = readBox(c.boxK1)
+                local k2Buf = readBox(c.boxK2)
+                if type(rawget(c.boxSeq, seqIdx or 4)) ~= "number" or not isBuffer(k1Buf) or not isBuffer(k2Buf) then
+                    force = true
+                end
+            else
+                return c
+            end
+        else
+            force = true
         end
     end
 
@@ -255,6 +270,7 @@ local function resolveRefs(force)
     }
 
     state.cachedRefs = refs
+    state.lastRefCheck = now
     return refs
 end
 
@@ -372,8 +388,15 @@ local function fireParryOnce(modeLabel)
         or typeSafe(remoteRaw) ~= "Instance"
         or not remoteRaw:IsA("RemoteEvent")
     then
-        state.lastStatus = "Incomplete refs"
-        return false
+        refs = resolveRefs(true)
+        if not refs then
+            state.lastStatus = "Incomplete refs"
+            return false
+        end
+        _, seqIdx = readBox(refs.boxSeq)
+        k1Buf, k1Idx = readBox(refs.boxK1)
+        k2Buf, k2Idx = readBox(refs.boxK2)
+        remoteRaw = readBox(refs.remoteBox)
     end
 
     local camera = Workspace.CurrentCamera
@@ -587,11 +610,11 @@ local function isTargetingMe(ballInst, ballPart, ballPos, vel, myPos)
     end
 
     local speed = vel.Magnitude
-    if speed > 4 then
+    if speed > 3 then
         local toMe = myPos - ballPos
         if toMe.Magnitude > 0.01 then
             local dot = vel.Unit:Dot(toMe.Unit)
-            return dot >= 0.45
+            return dot >= 0.35
         end
     end
     return true
@@ -618,13 +641,21 @@ local function getNearestEnemyDistance(myPos)
     return minDist
 end
 
-local function computeDynamicParryRadius(approachSpeed, accel, ping)
-    local clampedPing = math.clamp(ping, 0.01, 0.25)
-    local speedFactor = math.max(0, approachSpeed - 18) * 0.16
-    local accelLead = math.max(0, accel) * 0.025
-    local pingLead = approachSpeed * clampedPing * 0.85
-    local radius = 7.5 + speedFactor + accelLead + pingLead
-    return math.clamp(radius, 7.5, 88)
+-- Aggressive dynamic radius + time-to-impact lead for fast/curved balls
+local function computeAggressiveParryRadius(dist, approachSpeed, accel, ping)
+    local clampedPing = math.clamp(ping, 0.005, 0.28)
+    local speedBonus = math.max(0, approachSpeed - 14) * 0.22
+    local accelBonus = math.max(0, accel) * 0.04
+    local pingLead = approachSpeed * clampedPing * 1.15
+    local ttiLead = 0
+    if approachSpeed > 25 then
+        local tti = dist / approachSpeed
+        if tti <= 0.24 then
+            ttiLead = approachSpeed * 0.065
+        end
+    end
+    local radius = 8.5 + speedBonus + accelBonus + pingLead + ttiLead
+    return math.clamp(radius, 8.5, 115)
 end
 
 -- Stylish UI Helpers
@@ -646,7 +677,7 @@ local function applyBackgroundImage(container, cornerRadius)
     bg.Position = UDim2.fromScale(0, 0)
     bg.BackgroundTransparency = 1
     bg.Image = BG_IMAGE
-    bg.ImageTransparency = math.clamp(BG_TRANSPARENCY or 0.72, 0, 1)
+    bg.ImageTransparency = math.clamp(BG_TRANSPARENCY or 0.65, 0, 1)
     bg.ScaleType = Enum.ScaleType.Crop
     bg.ZIndex = 0
     bg.Parent = container
@@ -991,7 +1022,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         return
     end
 
-    -- 1) Manual SPAM UI toggle (0.01s)
+    -- 1) Manual SPAM UI toggle (0.008s)
     if state.manualSpamActive then
         manualSpamAcc += dt
         if manualSpamAcc >= SPAM_INTERVAL then
@@ -1013,6 +1044,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.parriedThisTurn = false
         state.triggeredThisTurn = false
         state.lastApproachSpeed = 0
+        state.lastDist = math.huge
         return
     end
 
@@ -1023,7 +1055,17 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.parriedThisTurn = false
         state.triggeredThisTurn = false
         state.lastApproachSpeed = 0
+        state.lastDist = math.huge
+        state.lastBallRef = nil
         return
+    end
+
+    if state.lastBallRef ~= ballPart then
+        state.lastBallRef = ballPart
+        state.parriedThisTurn = false
+        state.triggeredThisTurn = false
+        state.lastApproachSpeed = 0
+        state.lastDist = math.huge
     end
 
     local myPos = myHrp.Position
@@ -1040,6 +1082,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.parriedThisTurn = false
         state.triggeredThisTurn = false
         state.lastApproachSpeed = 0
+        state.lastDist = dist
         return
     end
 
@@ -1048,6 +1091,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.parriedThisTurn = false
         state.triggeredThisTurn = false
         state.lastApproachSpeed = 0
+        state.lastDist = dist
     end
 
     local approachSpeed = 0
@@ -1055,9 +1099,14 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         approachSpeed = math.max(0, vel:Dot(toMe.Unit))
     end
 
+    -- Re-arm parry if ball suddenly speeds up or snaps closer after a previous parry
+    if state.parriedThisTurn and (approachSpeed > state.lastApproachSpeed * 1.35 + 14) and dist < 42 then
+        state.parriedThisTurn = false
+    end
+
     -- 2) TI (Trigger Bot) UI toggle: instant response as soon as ball rushes toward player
-    if state.triggerBotActive and not state.triggeredThisTurn and (approachSpeed > 6 or speed > 12) then
-        if (os.clock() - state.lastTriggerClock) >= 0.08 then
+    if state.triggerBotActive and not state.triggeredThisTurn and (approachSpeed > 4 or speed > 10) then
+        if (os.clock() - state.lastTriggerClock) >= 0.04 then
             local fired = pcall(fireParryOnce, "TI")
             if fired then
                 state.triggeredThisTurn = true
@@ -1073,6 +1122,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         accel = (approachSpeed - state.lastApproachSpeed) / dt
     end
     state.lastApproachSpeed = approachSpeed
+    state.lastDist = dist
 
     local enemyDist = getNearestEnemyDistance(myPos)
     local ping = 0.05
@@ -1080,13 +1130,13 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         ping = localPlayer:GetNetworkPing()
     end)
 
-    local dynamicRadius = computeDynamicParryRadius(approachSpeed, accel, ping)
+    local dynamicRadius = computeAggressiveParryRadius(dist, approachSpeed, accel, ping)
 
-    -- 3) Auto Spam (0.01s) during close-range clash
-    local spamBallRange = math.clamp(16 + (speed * 0.06), 16, 28)
-    local spamEnemyRange = math.clamp(22 + (speed * 0.06), 22, 34)
+    -- 3) Auto Spam (0.008s) during close-range clash or high-speed exchanges
+    local spamBallRange = math.clamp(22 + (speed * 0.09), 22, 38)
+    local spamEnemyRange = math.clamp(28 + (speed * 0.08), 28, 44)
     local inSpamClash = state.autoSpam
-        and (dist <= spamBallRange and enemyDist <= spamEnemyRange and speed >= 30)
+        and (dist <= spamBallRange and enemyDist <= spamEnemyRange and speed >= 24)
 
     if inSpamClash then
         clashSpamAcc += dt
@@ -1103,12 +1153,12 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         clashSpamAcc = 0
     end
 
-    -- 4) Smart Auto Parry
-    if state.autoParry and not state.parriedThisTurn and approachSpeed > 1 then
-        local predictedDist = math.max(0, dist - (approachSpeed * math.clamp(ping, 0.01, 0.22)))
+    -- 4) Aggressive Auto Parry
+    if state.autoParry and not state.parriedThisTurn and approachSpeed > 0.8 then
+        local predictedDist = math.max(0, dist - (approachSpeed * math.clamp(ping, 0.005, 0.26)))
 
-        if dist <= dynamicRadius or predictedDist <= (dynamicRadius * 0.90) then
-            local cooldownPassed = (os.clock() - state.lastParryClock) >= 0.13
+        if dist <= dynamicRadius or predictedDist <= (dynamicRadius * 0.95) then
+            local cooldownPassed = (os.clock() - state.lastParryClock) >= PARRY_COOLDOWN
             if cooldownPassed then
                 local fired = pcall(fireParryOnce, string.format("PARRY(R:%.0f)", dynamicRadius))
                 if fired then
