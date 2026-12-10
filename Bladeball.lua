@@ -26,7 +26,7 @@ local BG_TRANSPARENCY = 0.65
 local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
 local SPAM_INTERVAL = 0
-local PARRY_COOLDOWN = 0.02
+local PARRY_COOLDOWN = 0.04
 
 local AIM_MODES = { "Camera", "Up", "Back", "Left", "Right", "Random" }
 
