@@ -24,9 +24,10 @@ local playerGui = localPlayer:WaitForChild("PlayerGui")
 local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
 local SPAM_INTERVAL = 0
-local PARRY_COOLDOWN = 0.04
-local SPAM_WINDOW = 0.15
-local SPAM_ENEMY_PROXIMITY = 30
+local PARRY_COOLDOWN = 0.032
+local SPAM_BURST_WINDOW = 0.24
+local SPAM_ENEMY_RANGE = 32
+local SPAM_BALL_RANGE = 44
 
 local AIM_MODES = { "Camera", "Straight", "Up", "Back", "Left", "Right", "Random" }
 
@@ -41,32 +42,23 @@ local state = {
     triggerBotActive = false,
     hubVisible = true,
     destroyed = false,
-    parryCount = 0,
-    spamCount = 0,
     lastParryClock = 0,
     lastTriggerClock = 0,
-    lastUiSyncClock = 0,
     lastFallbackBallScan = 0,
     cachedFallbackBallInst = nil,
     cachedFallbackBallPart = nil,
-    uiDirty = false,
     parryTimestamps = {},
     parriedThisTurn = false,
     triggeredThisTurn = false,
     lastApproachSpeed = 0,
     lastVelMag = 0,
     lastDist = math.huge,
+    lastMyPos = nil,
     lastBallRef = nil,
-    lastRadius = 8.5,
-    lastStatus = "Ready",
     cachedRefs = nil,
     lastRefCheck = 0,
     fpsBackup = nil,
 }
-
-local function markUiDirty()
-    state.uiDirty = true
-end
 
 local function recordParryEvent()
     local now = os.clock()
@@ -74,18 +66,18 @@ local function recordParryEvent()
     local kept = {}
     for i = 1, #state.parryTimestamps do
         local t = state.parryTimestamps[i]
-        if (now - t) <= SPAM_WINDOW then
+        if (now - t) <= SPAM_BURST_WINDOW then
             kept[#kept + 1] = t
         end
     end
     state.parryTimestamps = kept
 end
 
-local function hasTwoParriesInWindow()
+local function hasRapidParryExchange()
     local now = os.clock()
     local count = 0
     for i = 1, #state.parryTimestamps do
-        if (now - state.parryTimestamps[i]) <= SPAM_WINDOW then
+        if (now - state.parryTimestamps[i]) <= SPAM_BURST_WINDOW then
             count += 1
             if count >= 2 then
                 return true
@@ -512,8 +504,6 @@ end
 local function fireParryOnce(modeLabel, countAsParryEvent)
     local refs = resolveRefs(false) or resolveRefs(true)
     if not refs then
-        state.lastStatus = "Waiting PRY..."
-        markUiDirty()
         return false
     end
 
@@ -538,8 +528,6 @@ local function fireParryOnce(modeLabel, countAsParryEvent)
     then
         refs = resolveRefs(true)
         if not refs then
-            state.lastStatus = "Incomplete refs"
-            markUiDirty()
             return false
         end
         _, seqIdx = readBox(refs.boxSeq)
@@ -661,16 +649,9 @@ local function fireParryOnce(modeLabel, countAsParryEvent)
         rawset(refs.boxK1, k1Idx or 4, newK1)
         rawset(refs.boxK2, k2Idx or 4, r32)
         state.lastParryClock = os.clock()
-        if modeLabel == "SPAM" or modeLabel == "MSPAM" then
-            state.spamCount += 1
-        else
-            state.parryCount += 1
-            if countAsParryEvent ~= false then
-                recordParryEvent()
-            end
+        if countAsParryEvent ~= false then
+            recordParryEvent()
         end
-        state.lastStatus = string.format("%s[%s] | #%d", modeLabel, getAimMode(), nextSeq)
-        markUiDirty()
         syncBir(refs)
         return true
     end
@@ -797,7 +778,7 @@ local function isTargetingMe(ballInst, ballPart, ballPos, vel, myPos)
     end
 
     local speed = vel.Magnitude
-    if speed < 4.5 then
+    if speed < 3.5 then
         return false
     end
 
@@ -808,10 +789,10 @@ local function isTargetingMe(ballInst, ballPart, ballPos, vel, myPos)
 
     local dot = vel.Unit:Dot(toMe.Unit)
     local horizOffset = Vector3.new(toMe.X, 0, toMe.Z).Magnitude
-    if ballPos.Y > myPos.Y + 8 and horizOffset < 18 and vel.Y < -8 then
-        return dot >= 0.30
+    if ballPos.Y > myPos.Y + 7 and horizOffset < 22 and vel.Y < -6 then
+        return dot >= 0.25
     end
-    return dot >= 0.50
+    return dot >= 0.45
 end
 
 local function getNearestEnemyDistance(myPos)
@@ -837,33 +818,75 @@ local function getNearestEnemyDistance(myPos)
     return minDist
 end
 
-local function computeFastParryRadius(dist, approachSpeed, speed, accel, ping, isHighDrop, dropSpeed, speedSurge)
-    local clampedPing = math.clamp(ping, 0.005, 0.24)
-    local effectiveSpeed = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.85) or approachSpeed)
+-- คำนวณระยะตีบอลใหม่ให้รองรับทั้งเดินเข้าใกล้ไว ๆ และบอลพุ่งไกลความเร็วสูง
+local function computeParryRadius(dist, closingSpeed, speed, accel, ping, isHighDrop, dropSpeed, speedSurge, enemyDist)
+    local clampedPing = math.clamp(ping, 0.005, 0.26)
+    local effectiveSpeed = math.max(closingSpeed, isHighDrop and (dropSpeed * 0.9) or closingSpeed)
 
-    local baseRadius = 7.2
-    local speedScaling = math.max(0, effectiveSpeed - 15) * 0.20
-    local accelScaling = math.max(0, accel) * 0.028
-    local pingScaling = effectiveSpeed * clampedPing * 0.92
+    local isCloseCombat = (dist <= 22) or (enemyDist <= 22)
+    local baseRadius = isCloseCombat and 10.5 or 8.4
 
-    local highSpeedLead = 0
-    if effectiveSpeed > 32 then
-        highSpeedLead = (effectiveSpeed - 32) * 0.08
-    end
+    -- เผื่อความเร็วพุ่งเข้าหาและระยะเดินเข้าหากันไว ๆ
+    local speedScaling = math.max(0, effectiveSpeed - 12) * (isCloseCombat and 0.28 or 0.23)
+    local accelScaling = math.max(0, accel) * 0.035
+    local pingScaling = effectiveSpeed * clampedPing * 1.05
 
-    local ttiLead = 0
-    if effectiveSpeed > 22 then
-        local tti = dist / effectiveSpeed
-        if tti <= 0.22 then
-            ttiLead = effectiveSpeed * 0.055
+    -- บอลไกลแต่พุ่งไวมาก เผื่อล่วงหน้าตามเวลาถึงตัว
+    local farFastLead = 0
+    if effectiveSpeed > 34 and dist > 25 then
+        local tti = dist / math.max(effectiveSpeed, 1)
+        if tti <= 0.42 then
+            farFastLead = effectiveSpeed * 0.085
         end
     end
 
-    local dropScaling = isHighDrop and 4.2 or 0
-    local surgeBonus = (speedSurge and dist < 46) and (5.5 + math.max(0, speed - 40) * 0.08) or 0
+    -- ระยะประชิดเผื่อจังหวะเปลี่ยนทิศไว
+    local closeFastLead = 0
+    if dist <= 18 and effectiveSpeed > 18 then
+        closeFastLead = 3.2 + (effectiveSpeed - 18) * 0.07
+    end
 
-    local radius = baseRadius + speedScaling + accelScaling + pingScaling + highSpeedLead + ttiLead + dropScaling + surgeBonus
-    return math.clamp(radius, 7.2, 95)
+    local dropScaling = isHighDrop and 5.2 or 0
+    local surgeBonus = (speedSurge and dist < 56) and (6.5 + math.max(0, speed - 35) * 0.09) or 0
+
+    local radius = baseRadius
+        + speedScaling
+        + accelScaling
+        + pingScaling
+        + farFastLead
+        + closeFastLead
+        + dropScaling
+        + surgeBonus
+
+    return math.clamp(radius, 9.0, 105)
+end
+
+-- เงื่อนไขใหม่ของ Auto Spam:
+-- ทำงานเฉพาะตอนอยู่ใกล้ศัตรูในระยะสู้ บอลกำลังพุ่งมาหาเราในระยะปะทะ
+-- และมีการโต้กลับถี่ในเวลาสั้น หรือบอลพุ่งเข้าประชิดตัวเร็วมาก
+local function shouldRunAutoSpam(dist, effectiveSpeed, enemyDist, speedSurge)
+    if not state.autoSpam then
+        return false
+    end
+    if enemyDist > SPAM_ENEMY_RANGE then
+        return false
+    end
+    if dist > SPAM_BALL_RANGE then
+        return false
+    end
+    if effectiveSpeed < 10 then
+        return false
+    end
+    if hasRapidParryExchange() then
+        return true
+    end
+    if speedSurge and dist <= 28 then
+        return true
+    end
+    if dist <= 13.5 and effectiveSpeed >= 22 then
+        return true
+    end
+    return false
 end
 
 local function applyBoostFps(enabled)
@@ -1196,9 +1219,7 @@ local function createSpamUi()
 
     attachButtonDragAndClick(btn, function()
         state.manualSpamActive = not state.manualSpamActive
-        state.lastStatus = state.manualSpamActive and "SPAM (ON)" or "SPAM (OFF)"
         styleToggleButton(btn, "SPAM", state.manualSpamActive)
-        markUiDirty()
     end)
 
     spamGui = sg
@@ -1241,9 +1262,7 @@ local function createTiUi()
     attachButtonDragAndClick(btn, function()
         state.triggerBotActive = not state.triggerBotActive
         state.triggeredThisTurn = false
-        state.lastStatus = state.triggerBotActive and "TI (ON)" or "TI (OFF)"
         styleToggleButton(btn, "TI", state.triggerBotActive)
-        markUiDirty()
     end)
 
     tiGui = sg
@@ -1259,7 +1278,7 @@ mainGui.Parent = playerGui
 
 mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainFrame"
-mainFrame.Size = UDim2.fromOffset(276, 274)
+mainFrame.Size = UDim2.fromOffset(276, 244)
 mainFrame.Position = UDim2.new(0.5, -138, 0.08, 0)
 mainFrame.BackgroundColor3 = Color3.fromRGB(20, 24, 34)
 mainFrame.BorderSizePixel = 0
@@ -1326,18 +1345,6 @@ local btnBoostFps = makeMainButton(142)
 local btnOpenSpamUi = makeMainButton(176)
 local btnOpenTiUi = makeMainButton(210)
 
-local statusLabel = Instance.new("TextLabel")
-statusLabel.Size = UDim2.new(1, -24, 0, 24)
-statusLabel.Position = UDim2.fromOffset(12, 246)
-statusLabel.BackgroundTransparency = 1
-statusLabel.TextColor3 = Color3.fromRGB(185, 200, 225)
-statusLabel.Font = Enum.Font.GothamMedium
-statusLabel.TextSize = 11
-statusLabel.TextXAlignment = Enum.TextXAlignment.Left
-statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
-statusLabel.ZIndex = 4
-statusLabel.Parent = mainFrame
-
 local function setButtonGradient(btn, cTop, cBot)
     btn.BackgroundColor3 = cTop
     local g = btn:FindFirstChildOfClass("UIGradient")
@@ -1347,9 +1354,6 @@ local function setButtonGradient(btn, cTop, cBot)
 end
 
 local function refreshUi()
-    state.uiDirty = false
-    state.lastUiSyncClock = os.clock()
-
     if state.autoParry then
         btnAutoParry.Text = "Auto Parry (ON)"
         setButtonGradient(btnAutoParry, Color3.fromRGB(40, 192, 108), Color3.fromRGB(22, 128, 68))
@@ -1395,18 +1399,15 @@ local function refreshUi()
 
     styleToggleButton(spamBtn, "SPAM", state.manualSpamActive)
     styleToggleButton(tiBtn, "TI", state.triggerBotActive)
-    statusLabel.Text = string.format("P:%d | S:%d | %s", state.parryCount, state.spamCount, state.lastStatus)
 end
 
 btnAutoParry.MouseButton1Click:Connect(function()
     state.autoParry = not state.autoParry
-    state.lastStatus = state.autoParry and "AutoParry (ON)" or "AutoParry (OFF)"
     refreshUi()
 end)
 
 btnAutoSpam.MouseButton1Click:Connect(function()
     state.autoSpam = not state.autoSpam
-    state.lastStatus = state.autoSpam and "AutoSpam (ON)" or "AutoSpam (OFF)"
     refreshUi()
 end)
 
@@ -1415,13 +1416,11 @@ btnAimMode.MouseButton1Click:Connect(function()
     if state.aimModeIndex > #AIM_MODES then
         state.aimModeIndex = 1
     end
-    state.lastStatus = "Aim: " .. getAimMode()
     refreshUi()
 end)
 
 btnBoostFps.MouseButton1Click:Connect(function()
     applyBoostFps(not state.boostFps)
-    state.lastStatus = state.boostFps and "Boost FPS (ON)" or "Boost FPS (OFF)"
     refreshUi()
 end)
 
@@ -1446,9 +1445,6 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
     if not state.autoParry and not state.autoSpam and not state.manualSpamActive and not state.triggerBotActive then
         clashSpamAcc = 0
         manualSpamAcc = 0
-        if state.uiDirty and (os.clock() - state.lastUiSyncClock) >= 0.08 then
-            refreshUi()
-        end
         return
     end
 
@@ -1474,13 +1470,17 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.lastApproachSpeed = 0
         state.lastVelMag = 0
         state.lastDist = math.huge
-        if state.uiDirty and (os.clock() - state.lastUiSyncClock) >= 0.08 then
-            refreshUi()
-        end
+        state.lastMyPos = nil
         return
     end
 
     local myPos = myHrp.Position
+    local myWalkSpeed = 0
+    if state.lastMyPos and dt > 0 then
+        myWalkSpeed = (myPos - state.lastMyPos).Magnitude / dt
+    end
+    state.lastMyPos = myPos
+
     local ballInst, ballPart = getRealBall(myPos)
     if not ballPart then
         clashSpamAcc = 0
@@ -1491,9 +1491,6 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.lastVelMag = 0
         state.lastDist = math.huge
         state.lastBallRef = nil
-        if state.uiDirty and (os.clock() - state.lastUiSyncClock) >= 0.08 then
-            refreshUi()
-        end
         return
     end
 
@@ -1521,9 +1518,6 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.lastApproachSpeed = 0
         state.lastVelMag = speed
         state.lastDist = dist
-        if state.uiDirty and (os.clock() - state.lastUiSyncClock) >= 0.08 then
-            refreshUi()
-        end
         return
     end
 
@@ -1535,24 +1529,26 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.lastDist = dist
     end
 
-    local approachSpeed = 0
+    local ballApproachSpeed = 0
     if dist > 0.001 and speed > 0.1 then
-        approachSpeed = math.max(0, vel:Dot(toMe.Unit))
+        ballApproachSpeed = math.max(0, vel:Dot(toMe.Unit))
     end
 
+    -- รวมความเร็วที่เดินเข้าหากันด้วยเพื่อกันจังหวะเดินเข้าไปใกล้ไว ๆ
+    local closingSpeed = ballApproachSpeed + (myWalkSpeed * 0.65)
     local dropSpeed = math.max(0, -vel.Y)
-    local isHighDrop = (ballPos.Y > myPos.Y + 8) and (vel.Y < -8) and (dist < 48)
-    local effectiveApproach = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.85) or approachSpeed)
+    local isHighDrop = (ballPos.Y > myPos.Y + 7) and (vel.Y < -6) and (dist < 52)
+    local effectiveSpeed = math.max(closingSpeed, isHighDrop and (dropSpeed * 0.9) or closingSpeed)
 
-    local speedSurge = (effectiveApproach > state.lastApproachSpeed * 1.32 + 12)
-        or (speed > state.lastVelMag * 1.38 + 14)
+    local speedSurge = (effectiveSpeed > state.lastApproachSpeed * 1.28 + 10)
+        or (speed > state.lastVelMag * 1.32 + 12)
 
-    if state.parriedThisTurn and speedSurge and dist < 40 then
+    if state.parriedThisTurn and speedSurge and dist < 46 then
         state.parriedThisTurn = false
     end
 
-    if state.triggerBotActive and not state.triggeredThisTurn and (effectiveApproach > 7.0 or speed > 16) then
-        if (os.clock() - state.lastTriggerClock) >= 0.035 then
+    if state.triggerBotActive and not state.triggeredThisTurn and (effectiveSpeed > 6.5 or speed > 14) then
+        if (os.clock() - state.lastTriggerClock) >= 0.032 then
             local fired = pcall(fireParryOnce, "TI", true)
             if fired then
                 state.triggeredThisTurn = true
@@ -1564,9 +1560,9 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
 
     local accel = 0
     if dt > 0 and state.lastApproachSpeed > 0 then
-        accel = (effectiveApproach - state.lastApproachSpeed) / dt
+        accel = (effectiveSpeed - state.lastApproachSpeed) / dt
     end
-    state.lastApproachSpeed = effectiveApproach
+    state.lastApproachSpeed = effectiveSpeed
     state.lastVelMag = speed
     state.lastDist = dist
 
@@ -1575,27 +1571,20 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         ping = localPlayer:GetNetworkPing()
     end)
 
-    local dynamicRadius = computeFastParryRadius(
+    local enemyDist = getNearestEnemyDistance(myPos)
+    local dynamicRadius = computeParryRadius(
         dist,
-        effectiveApproach,
+        effectiveSpeed,
         speed,
         accel,
         ping,
         isHighDrop,
         dropSpeed,
-        speedSurge
+        speedSurge,
+        enemyDist
     )
-    state.lastRadius = dynamicRadius
 
-    local inSpamClash = false
-    if state.autoSpam and hasTwoParriesInWindow() then
-        local spamBallRange = math.clamp(22 + (speed * 0.09), 22, 40)
-        if dist <= spamBallRange and getNearestEnemyDistance(myPos) <= SPAM_ENEMY_PROXIMITY then
-            inSpamClash = true
-        end
-    end
-
-    if inSpamClash then
+    if shouldRunAutoSpam(dist, effectiveSpeed, enemyDist, speedSurge) then
         clashSpamAcc += dt
         if clashSpamAcc >= SPAM_INTERVAL then
             clashSpamAcc -= SPAM_INTERVAL
@@ -1604,28 +1593,25 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
             end
             pcall(fireParryOnce, "SPAM", false)
         end
+        return
     else
         clashSpamAcc = 0
-        if state.autoParry and not state.parriedThisTurn and (effectiveApproach > 3.0 or isHighDrop) then
-            local predictedDist = math.max(0, dist - (effectiveApproach * math.clamp(ping * 0.85, 0.005, 0.22)))
-            local dropTrigger = isHighDrop and (dist <= math.max(dynamicRadius, 18))
+    end
 
-            if dist <= dynamicRadius or predictedDist <= (dynamicRadius * 0.92) or dropTrigger then
-                local cooldownPassed = (os.clock() - state.lastParryClock) >= PARRY_COOLDOWN
-                if cooldownPassed then
-                    local tagLabel = speedSurge and string.format("SURGE(R:%.0f)", dynamicRadius)
-                        or (isHighDrop and "DROP_PARRY" or string.format("PARRY(R:%.0f)", dynamicRadius))
-                    local fired = pcall(fireParryOnce, tagLabel, true)
-                    if fired then
-                        state.parriedThisTurn = true
-                    end
+    if state.autoParry and not state.parriedThisTurn and (effectiveSpeed > 2.5 or isHighDrop) then
+        local pingLead = math.clamp(ping * 0.95, 0.005, 0.25)
+        local predictedDist = math.max(0, dist - (effectiveSpeed * pingLead))
+        local dropTrigger = isHighDrop and (dist <= math.max(dynamicRadius, 20))
+
+        if dist <= dynamicRadius or predictedDist <= (dynamicRadius * 0.96) or dropTrigger then
+            local cooldownPassed = (os.clock() - state.lastParryClock) >= PARRY_COOLDOWN
+            if cooldownPassed then
+                local fired = pcall(fireParryOnce, "PARRY", true)
+                if fired then
+                    state.parriedThisTurn = true
                 end
             end
         end
-    end
-
-    if state.uiDirty and (os.clock() - state.lastUiSyncClock) >= 0.08 then
-        refreshUi()
     end
 end)
 
