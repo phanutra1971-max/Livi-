@@ -25,10 +25,10 @@ local BG_TRANSPARENCY = 0.65
 
 local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
-local SPAM_INTERVAL = 0.008
-local PARRY_COOLDOWN = 0.03
+local SPAM_INTERVAL = 0.015
+local PARRY_COOLDOWN = 0.06
 local SPAM_WINDOW = 0.15
-local SPAM_ENEMY_PROXIMITY = 24
+local SPAM_ENEMY_PROXIMITY = 20
 
 local AIM_MODES = { "Camera", "Up", "Back", "Left", "Right", "Random" }
 
@@ -40,6 +40,7 @@ local state = {
     tiUiCreated = false,
     manualSpamActive = false,
     triggerBotActive = false,
+    minimized = false,
     destroyed = false,
     parryCount = 0,
     spamCount = 0,
@@ -596,7 +597,8 @@ local function getMyHRP()
         return nil
     end
     local hrp = char:FindFirstChild("HumanoidRootPart")
-    if hrp and hrp:IsA("BasePart") then
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hrp and hrp:IsA("BasePart") and hum and hum.Health > 0 then
         return hrp
     end
     return nil
@@ -623,7 +625,6 @@ local function getRealBall(myPos)
     local ballsFolder = Workspace:FindFirstChild("Balls")
     local trainingBallsFolder = Workspace:FindFirstChild("TrainingBalls")
 
-    -- 1) Match balls in Workspace.Balls
     if ballsFolder then
         local bestInst, bestPart = nil, nil
         local bestScore = math.huge
@@ -648,19 +649,17 @@ local function getRealBall(myPos)
         end
     end
 
-    -- 2) Training balls in Workspace.TrainingBalls (random names every spawn)
     if trainingBallsFolder then
         local bestInst, bestPart = nil, nil
         local bestScore = math.huge
         for _, desc in ipairs(trainingBallsFolder:GetDescendants()) do
             if desc:IsA("BasePart") and not desc.Anchored and not isPartInsideCharacter(desc) and desc.Size.Magnitude < 30 then
                 local dist = myPos and (desc.Position - myPos).Magnitude or 0
-                if dist < 240 then
+                if dist < 220 then
                     local velMag = desc.AssemblyLinearVelocity.Magnitude
                     local parentModel = desc:FindFirstAncestorOfClass("Model")
                     local targetInst = (parentModel and parentModel ~= trainingBallsFolder) and parentModel or desc
-                    -- Prioritize moving/dropping ball closest to player
-                    local score = dist - (velMag > 0.5 and 220 or 0)
+                    local score = dist - (velMag > 1.0 and 220 or 0)
                     if score < bestScore then
                         bestScore = score
                         bestInst = targetInst
@@ -701,17 +700,18 @@ local function getBallTargetName(ballInst, ballPart)
     return nil
 end
 
--- Reliable targeting check for both real matches and TrainingBalls
 local function isTargetingMe(ballInst, ballPart, ballPos, vel, myPos)
-    local inTrainingFolder = (ballPart and ballPart:IsDescendantOf(Workspace:FindFirstChild("TrainingBalls") or game))
-        or (ballInst and ballInst:IsDescendantOf(Workspace:FindFirstChild("TrainingBalls") or game))
+    local trainingFolder = Workspace:FindFirstChild("TrainingBalls")
+    local inTrainingFolder = (trainingFolder ~= nil) and (
+        (ballPart and ballPart:IsDescendantOf(trainingFolder))
+        or (ballInst and ballInst:IsDescendantOf(trainingFolder))
+    )
 
     local targetName = getBallTargetName(ballInst, ballPart)
     if targetName ~= nil and targetName ~= "" then
         if targetName == localPlayer.Name then
             return true
         end
-        -- In TrainingBalls, don't block if target attribute is dummy/bot/random
         if not inTrainingFolder then
             local alive = Workspace:FindFirstChild("Alive")
             if alive and alive:FindFirstChild(localPlayer.Name) then
@@ -721,24 +721,22 @@ local function isTargetingMe(ballInst, ballPart, ballPos, vel, myPos)
     end
 
     local speed = vel.Magnitude
-    if speed > 1.5 then
+    if speed > 2.0 then
         local toMe = myPos - ballPos
         if toMe.Magnitude > 0.01 then
             local dot = vel.Unit:Dot(toMe.Unit)
             local horizOffset = Vector3.new(toMe.X, 0, toMe.Z).Magnitude
-            -- High drop ball from above
             if ballPos.Y > myPos.Y + 5 and horizOffset < 28 and vel.Y < -3 then
-                return dot >= 0.05
+                return dot >= 0.08
             end
-            -- Training balls often bounce/arc at wider angles
             if inTrainingFolder then
-                return dot >= 0.12
+                return dot >= 0.16
             end
-            return dot >= 0.24
+            return dot >= 0.30
         end
     end
 
-    return true
+    return inTrainingFolder == true
 end
 
 local function getNearestEnemyDistance(myPos)
@@ -763,21 +761,21 @@ local function getNearestEnemyDistance(myPos)
 end
 
 local function computeAggressiveParryRadius(dist, approachSpeed, accel, ping, isHighDrop, dropSpeed)
-    local clampedPing = math.clamp(ping, 0.005, 0.28)
-    local effectiveSpeed = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.95) or approachSpeed)
-    local speedBonus = math.max(0, effectiveSpeed - 10) * 0.26
-    local accelBonus = math.max(0, accel) * 0.05
-    local pingLead = effectiveSpeed * clampedPing * 1.25
+    local clampedPing = math.clamp(ping, 0.005, 0.25)
+    local effectiveSpeed = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.92) or approachSpeed)
+    local speedBonus = math.max(0, effectiveSpeed - 12) * 0.22
+    local accelBonus = math.max(0, accel) * 0.04
+    local pingLead = effectiveSpeed * clampedPing * 1.15
     local ttiLead = 0
-    if effectiveSpeed > 18 then
+    if effectiveSpeed > 20 then
         local tti = dist / effectiveSpeed
-        if tti <= 0.30 then
-            ttiLead = effectiveSpeed * 0.08
+        if tti <= 0.26 then
+            ttiLead = effectiveSpeed * 0.065
         end
     end
-    local dropBonus = isHighDrop and 7.5 or 0
-    local radius = 11.0 + speedBonus + accelBonus + pingLead + ttiLead + dropBonus
-    return math.clamp(radius, 11.0, 135)
+    local dropBonus = isHighDrop and 6.5 or 0
+    local radius = 10.5 + speedBonus + accelBonus + pingLead + ttiLead + dropBonus
+    return math.clamp(radius, 10.5, 125)
 end
 
 -- UI Helpers
@@ -893,16 +891,16 @@ local function createSpamUi()
 
     local btn = Instance.new("TextButton")
     btn.Name = "SpamToggleCard"
-    btn.Size = UDim2.fromOffset(142, 58)
-    btn.Position = UDim2.new(0.14, 0, 0.44, 0)
+    btn.Size = UDim2.fromOffset(118, 46)
+    btn.Position = UDim2.new(0.03, 0, 0.52, 0)
     btn.BorderSizePixel = 0
     btn.TextColor3 = Color3.fromRGB(255, 255, 255)
     btn.Font = Enum.Font.GothamBold
-    btn.TextSize = 15
+    btn.TextSize = 13
     btn.ZIndex = 2
     btn.Parent = sg
 
-    local r = UDim.new(0, 12)
+    local r = UDim.new(0, 11)
     Instance.new("UICorner", btn).CornerRadius = r
     applyGradient(btn, Color3.fromRGB(210, 58, 72), Color3.fromRGB(132, 26, 38), 90)
     applyBackgroundImage(btn, r)
@@ -939,16 +937,16 @@ local function createTiUi()
 
     local btn = Instance.new("TextButton")
     btn.Name = "TiToggleCard"
-    btn.Size = UDim2.fromOffset(142, 58)
-    btn.Position = UDim2.new(0.86, -142, 0.44, 0)
+    btn.Size = UDim2.fromOffset(118, 46)
+    btn.Position = UDim2.new(0.97, -118, 0.36, 0)
     btn.BorderSizePixel = 0
     btn.TextColor3 = Color3.fromRGB(255, 255, 255)
     btn.Font = Enum.Font.GothamBold
-    btn.TextSize = 15
+    btn.TextSize = 13
     btn.ZIndex = 2
     btn.Parent = sg
 
-    local r = UDim.new(0, 12)
+    local r = UDim.new(0, 11)
     Instance.new("UICorner", btn).CornerRadius = r
     applyGradient(btn, Color3.fromRGB(210, 58, 72), Color3.fromRGB(132, 26, 38), 90)
     applyBackgroundImage(btn, r)
@@ -980,8 +978,8 @@ mainGui.Parent = playerGui
 
 local mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainFrame"
-mainFrame.Size = UDim2.fromOffset(262, 262)
-mainFrame.Position = UDim2.new(0.5, -131, 0.10, 0)
+mainFrame.Size = UDim2.fromOffset(236, 246)
+mainFrame.Position = UDim2.new(0.02, 0, 0.14, 0)
 mainFrame.BackgroundColor3 = Color3.fromRGB(18, 22, 32)
 mainFrame.BorderSizePixel = 0
 mainFrame.Parent = mainGui
@@ -998,7 +996,7 @@ mainStroke.Thickness = 1.5
 
 local topBar = Instance.new("Frame")
 topBar.Name = "TopBar"
-topBar.Size = UDim2.new(1, 0, 0, 32)
+topBar.Size = UDim2.new(1, 0, 0, 30)
 topBar.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
 topBar.BackgroundTransparency = 0.94
 topBar.BorderSizePixel = 0
@@ -1009,27 +1007,48 @@ Instance.new("UICorner", topBar).CornerRadius = UDim.new(0, 14)
 makeDraggable(topBar, mainFrame)
 
 local mainTitle = Instance.new("TextLabel")
-mainTitle.Size = UDim2.new(1, -24, 1, 0)
-mainTitle.Position = UDim2.fromOffset(12, 0)
+mainTitle.Size = UDim2.new(1, -56, 1, 0)
+mainTitle.Position = UDim2.fromOffset(10, 0)
 mainTitle.BackgroundTransparency = 1
-mainTitle.Text = "PARRY CONTROL HUB"
+mainTitle.Text = "PARRY HUB"
 mainTitle.TextColor3 = Color3.fromRGB(240, 246, 255)
 mainTitle.Font = Enum.Font.GothamBlack
-mainTitle.TextSize = 13
+mainTitle.TextSize = 12
 mainTitle.TextXAlignment = Enum.TextXAlignment.Left
 mainTitle.ZIndex = 3
 mainTitle.Parent = topBar
 
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.fromOffset(36, 22)
+minBtn.Position = UDim2.new(1, -44, 0.5, -11)
+minBtn.BackgroundColor3 = Color3.fromRGB(56, 68, 96)
+minBtn.BorderSizePixel = 0
+minBtn.Text = "-"
+minBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 14
+minBtn.ZIndex = 4
+minBtn.Parent = topBar
+Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
+
+local bodyHolder = Instance.new("Frame")
+bodyHolder.Name = "BodyHolder"
+bodyHolder.Size = UDim2.new(1, 0, 1, -30)
+bodyHolder.Position = UDim2.fromOffset(0, 30)
+bodyHolder.BackgroundTransparency = 1
+bodyHolder.ZIndex = 2
+bodyHolder.Parent = mainFrame
+
 local function makeMainButton(yPos)
     local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(1, -24, 0, 31)
-    btn.Position = UDim2.fromOffset(12, yPos)
+    btn.Size = UDim2.new(1, -20, 0, 30)
+    btn.Position = UDim2.fromOffset(10, yPos)
     btn.BorderSizePixel = 0
     btn.TextColor3 = Color3.fromRGB(255, 255, 255)
     btn.Font = Enum.Font.GothamBold
-    btn.TextSize = 12
+    btn.TextSize = 11
     btn.ZIndex = 3
-    btn.Parent = mainFrame
+    btn.Parent = bodyHolder
 
     Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 9)
     applyGradient(btn, Color3.fromRGB(255, 255, 255), Color3.fromRGB(215, 220, 235), 90)
@@ -1041,23 +1060,23 @@ local function makeMainButton(yPos)
     return btn
 end
 
-local btnAutoParry = makeMainButton(38)
-local btnAutoSpam = makeMainButton(73)
-local btnAimMode = makeMainButton(108)
-local btnOpenSpamUi = makeMainButton(143)
-local btnOpenTiUi = makeMainButton(178)
+local btnAutoParry = makeMainButton(8)
+local btnAutoSpam = makeMainButton(42)
+local btnAimMode = makeMainButton(76)
+local btnOpenSpamUi = makeMainButton(110)
+local btnOpenTiUi = makeMainButton(144)
 
 local statusLabel = Instance.new("TextLabel")
-statusLabel.Size = UDim2.new(1, -24, 0, 24)
-statusLabel.Position = UDim2.fromOffset(12, 226)
+statusLabel.Size = UDim2.new(1, -20, 0, 22)
+statusLabel.Position = UDim2.fromOffset(10, 184)
 statusLabel.BackgroundTransparency = 1
 statusLabel.TextColor3 = Color3.fromRGB(185, 200, 225)
 statusLabel.Font = Enum.Font.GothamMedium
-statusLabel.TextSize = 11
+statusLabel.TextSize = 10
 statusLabel.TextXAlignment = Enum.TextXAlignment.Left
 statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
 statusLabel.ZIndex = 3
-statusLabel.Parent = mainFrame
+statusLabel.Parent = bodyHolder
 
 local function setButtonGradient(btn, cTop, cBot)
     btn.BackgroundColor3 = cTop
@@ -1066,6 +1085,17 @@ local function setButtonGradient(btn, cTop, cBot)
         g.Color = ColorSequence.new(cTop, cBot)
     end
 end
+
+local function applyMinimizeState()
+    bodyHolder.Visible = not state.minimized
+    minBtn.Text = state.minimized and "+" or "-"
+    mainFrame.Size = state.minimized and UDim2.fromOffset(170, 30) or UDim2.fromOffset(236, 246)
+end
+
+minBtn.MouseButton1Click:Connect(function()
+    state.minimized = not state.minimized
+    applyMinimizeState()
+end)
 
 local function refreshUi()
     if state.autoParry then
@@ -1234,16 +1264,15 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
     end
 
     local dropSpeed = math.max(0, -vel.Y)
-    local isHighDrop = (ballPos.Y > myPos.Y + 5) and (vel.Y < -4) and (dist < 70)
-    local effectiveApproach = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.95) or approachSpeed)
+    local isHighDrop = (ballPos.Y > myPos.Y + 6) and (vel.Y < -4) and (dist < 65)
+    local effectiveApproach = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.9) or approachSpeed)
 
-    -- Reset turn lock if ball gets closer with strong speed or speed spikes sharply
-    if state.parriedThisTurn and ((effectiveApproach > state.lastApproachSpeed * 1.2 + 8 and dist < 52) or (speed > state.lastVelMag * 1.35 + 10 and dist < 45)) then
+    if state.parriedThisTurn and (effectiveApproach > state.lastApproachSpeed * 1.35 + 14) and dist < 42 then
         state.parriedThisTurn = false
     end
 
-    if state.triggerBotActive and not state.triggeredThisTurn and (effectiveApproach > 3 or speed > 8) then
-        if (os.clock() - state.lastTriggerClock) >= 0.03 then
+    if state.triggerBotActive and not state.triggeredThisTurn and (effectiveApproach > 4 or speed > 10) then
+        if (os.clock() - state.lastTriggerClock) >= 0.05 then
             local fired = pcall(fireParryOnce, "TI", true)
             if fired then
                 state.triggeredThisTurn = true
@@ -1270,9 +1299,8 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
 
     local dynamicRadius = computeAggressiveParryRadius(dist, effectiveApproach, accel, ping, isHighDrop, dropSpeed)
 
-    -- Auto Spam requires nearby enemy AND 2 parries within 0.15s
     local enemyNearby = (enemyDist <= SPAM_ENEMY_PROXIMITY)
-    local spamBallRange = math.clamp(25 + (speed * 0.1), 25, 45)
+    local spamBallRange = math.clamp(22 + (speed * 0.08), 22, 38)
     local inSpamClash = state.autoSpam
         and enemyNearby
         and hasTwoParriesInWindow()
@@ -1293,11 +1321,11 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         clashSpamAcc = 0
     end
 
-    if state.autoParry and not state.parriedThisTurn and (effectiveApproach > 0.5 or isHighDrop) then
-        local predictedDist = math.max(0, dist - (effectiveApproach * math.clamp(ping, 0.005, 0.28)))
-        local dropTrigger = isHighDrop and (dist <= math.max(dynamicRadius, 28))
+    if state.autoParry and not state.parriedThisTurn and effectiveApproach > 1.2 then
+        local predictedDist = math.max(0, dist - (effectiveApproach * math.clamp(ping, 0.005, 0.24)))
+        local dropTrigger = isHighDrop and (dist <= math.max(dynamicRadius, 24))
 
-        if dist <= dynamicRadius or predictedDist <= (dynamicRadius * 0.98) or dropTrigger then
+        if dist <= dynamicRadius or predictedDist <= (dynamicRadius * 0.92) or dropTrigger then
             local cooldownPassed = (os.clock() - state.lastParryClock) >= PARRY_COOLDOWN
             if cooldownPassed then
                 local fired = pcall(fireParryOnce, isHighDrop and "DROP_PARRY" or string.format("PARRY(R:%.0f)", dynamicRadius), true)
