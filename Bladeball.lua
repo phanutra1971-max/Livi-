@@ -24,8 +24,10 @@ local playerGui = localPlayer:WaitForChild("PlayerGui")
 local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
 local SPAM_INTERVAL = 0
+local FURY_BURST_COUNT = 34
+local FURY_BURST_DELAY = 0.01
 local PARRY_COOLDOWN = 0.032
-local SPAM_BURST_WINDOW = 0.24
+local SPAM_BURST_WINDOW = 0.2
 local SPAM_ENEMY_RANGE = 32
 local SPAM_BALL_RANGE = 44
 
@@ -38,6 +40,8 @@ local state = {
     boostFps = false,
     spamUiCreated = false,
     tiUiCreated = false,
+    furyUiCreated = false,
+    furyBurstRunning = false,
     manualSpamActive = false,
     triggerBotActive = false,
     hubVisible = true,
@@ -59,6 +63,8 @@ local state = {
     lastRefCheck = 0,
     fpsBackup = nil,
 }
+
+local api = nil
 
 local function recordParryEvent()
     local now = os.clock()
@@ -659,6 +665,29 @@ local function fireParryOnce(modeLabel, countAsParryEvent)
     return false
 end
 
+local function runSlashedOfFuryBurst(count)
+    if state.destroyed or state.furyBurstRunning then
+        return
+    end
+    local total = tonumber(count) or FURY_BURST_COUNT
+    if total < 1 then
+        total = 1
+    end
+    state.furyBurstRunning = true
+    task.spawn(function()
+        for i = 1, total do
+            if state.destroyed then
+                break
+            end
+            pcall(fireParryOnce, "FURY", false)
+            if FURY_BURST_DELAY and FURY_BURST_DELAY > 0 and i < total then
+                task.wait(FURY_BURST_DELAY)
+            end
+        end
+        state.furyBurstRunning = false
+    end)
+end
+
 local function extractBallPart(inst)
     if inst:IsA("BasePart") then
         return inst
@@ -818,7 +847,6 @@ local function getNearestEnemyDistance(myPos)
     return minDist
 end
 
--- คำนวณระยะตีบอลใหม่ให้รองรับทั้งเดินเข้าใกล้ไว ๆ และบอลพุ่งไกลความเร็วสูง
 local function computeParryRadius(dist, closingSpeed, speed, accel, ping, isHighDrop, dropSpeed, speedSurge, enemyDist)
     local clampedPing = math.clamp(ping, 0.005, 0.26)
     local effectiveSpeed = math.max(closingSpeed, isHighDrop and (dropSpeed * 0.9) or closingSpeed)
@@ -826,12 +854,10 @@ local function computeParryRadius(dist, closingSpeed, speed, accel, ping, isHigh
     local isCloseCombat = (dist <= 22) or (enemyDist <= 22)
     local baseRadius = isCloseCombat and 10.5 or 8.4
 
-    -- เผื่อความเร็วพุ่งเข้าหาและระยะเดินเข้าหากันไว ๆ
     local speedScaling = math.max(0, effectiveSpeed - 12) * (isCloseCombat and 0.28 or 0.23)
     local accelScaling = math.max(0, accel) * 0.035
     local pingScaling = effectiveSpeed * clampedPing * 1.05
 
-    -- บอลไกลแต่พุ่งไวมาก เผื่อล่วงหน้าตามเวลาถึงตัว
     local farFastLead = 0
     if effectiveSpeed > 34 and dist > 25 then
         local tti = dist / math.max(effectiveSpeed, 1)
@@ -840,7 +866,6 @@ local function computeParryRadius(dist, closingSpeed, speed, accel, ping, isHigh
         end
     end
 
-    -- ระยะประชิดเผื่อจังหวะเปลี่ยนทิศไว
     local closeFastLead = 0
     if dist <= 18 and effectiveSpeed > 18 then
         closeFastLead = 3.2 + (effectiveSpeed - 18) * 0.07
@@ -861,9 +886,6 @@ local function computeParryRadius(dist, closingSpeed, speed, accel, ping, isHigh
     return math.clamp(radius, 9.0, 105)
 end
 
--- เงื่อนไขใหม่ของ Auto Spam:
--- ทำงานเฉพาะตอนอยู่ใกล้ศัตรูในระยะสู้ บอลกำลังพุ่งมาหาเราในระยะปะทะ
--- และมีการโต้กลับถี่ในเวลาสั้น หรือบอลพุ่งเข้าประชิดตัวเร็วมาก
 local function shouldRunAutoSpam(dist, effectiveSpeed, enemyDist, speedSurge)
     if not state.autoSpam then
         return false
@@ -1116,7 +1138,7 @@ local function attachButtonDragAndClick(btn, onToggleClick)
     end)
 end
 
-for _, name in ipairs({ "AutoParryHubGui", "SpamSeparateGui", "TiSeparateGui", "RealMatchParryGui", "HubToggleQuickGui" }) do
+for _, name in ipairs({ "AutoParryHubGui", "SpamSeparateGui", "TiSeparateGui", "FurySeparateGui", "SlowSeparateGui", "RealMatchParryGui", "HubToggleQuickGui" }) do
     local old = playerGui:FindFirstChild(name)
     if old then
         old:Destroy()
@@ -1127,6 +1149,8 @@ local spamGui = nil
 local spamBtn = nil
 local tiGui = nil
 local tiBtn = nil
+local furyGui = nil
+local furyBtn = nil
 local mainFrame = nil
 
 local function setHubVisible(vis)
@@ -1153,6 +1177,18 @@ local function styleToggleButton(btn, tagName, isOn)
         if grad then
             grad.Color = ColorSequence.new(Color3.fromRGB(210, 58, 72), Color3.fromRGB(132, 26, 38))
         end
+    end
+end
+
+local function styleActionButton(btn, labelText)
+    if not btn then
+        return
+    end
+    local grad = btn:FindFirstChildOfClass("UIGradient")
+    btn.Text = labelText
+    btn.BackgroundColor3 = Color3.fromRGB(224, 92, 32)
+    if grad then
+        grad.Color = ColorSequence.new(Color3.fromRGB(245, 118, 42), Color3.fromRGB(168, 46, 22))
     end
 end
 
@@ -1270,6 +1306,47 @@ local function createTiUi()
     styleToggleButton(tiBtn, "TI", state.triggerBotActive)
 end
 
+local function createFuryUi()
+    if furyGui then
+        return
+    end
+    state.furyUiCreated = true
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "FurySeparateGui"
+    sg.ResetOnSpawn = false
+    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    sg.Parent = playerGui
+
+    local btn = Instance.new("TextButton")
+    btn.Name = "FuryActionCard"
+    btn.Size = UDim2.fromOffset(168, 60)
+    btn.Position = UDim2.new(0.5, -84, 0.55, 0)
+    btn.BorderSizePixel = 0
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 14
+    btn.AutoButtonColor = false
+    btn.ZIndex = 3
+    btn.Parent = sg
+
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 12)
+    applyGradient(btn, Color3.fromRGB(245, 118, 42), Color3.fromRGB(168, 46, 22), 90)
+
+    local st = Instance.new("UIStroke", btn)
+    st.Color = Color3.fromRGB(255, 185, 110)
+    st.Transparency = 0.35
+    st.Thickness = 1.5
+
+    attachButtonDragAndClick(btn, function()
+        runSlashedOfFuryBurst(FURY_BURST_COUNT)
+    end)
+
+    furyGui = sg
+    furyBtn = btn
+    styleActionButton(furyBtn, "SLASHED OF FURY (34x)")
+end
+
 local mainGui = Instance.new("ScreenGui")
 mainGui.Name = "AutoParryHubGui"
 mainGui.ResetOnSpawn = false
@@ -1278,7 +1355,7 @@ mainGui.Parent = playerGui
 
 mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainFrame"
-mainFrame.Size = UDim2.fromOffset(276, 244)
+mainFrame.Size = UDim2.fromOffset(276, 278)
 mainFrame.Position = UDim2.new(0.5, -138, 0.08, 0)
 mainFrame.BackgroundColor3 = Color3.fromRGB(20, 24, 34)
 mainFrame.BorderSizePixel = 0
@@ -1344,6 +1421,7 @@ local btnAimMode = makeMainButton(108)
 local btnBoostFps = makeMainButton(142)
 local btnOpenSpamUi = makeMainButton(176)
 local btnOpenTiUi = makeMainButton(210)
+local btnOpenFuryUi = makeMainButton(244)
 
 local function setButtonGradient(btn, cTop, cBot)
     btn.BackgroundColor3 = cTop
@@ -1397,8 +1475,17 @@ local function refreshUi()
         setButtonGradient(btnOpenTiUi, Color3.fromRGB(56, 68, 96), Color3.fromRGB(36, 44, 64))
     end
 
+    if state.furyUiCreated then
+        btnOpenFuryUi.Text = "UI Slashed of Fury: Created"
+        setButtonGradient(btnOpenFuryUi, Color3.fromRGB(66, 135, 245), Color3.fromRGB(38, 84, 178))
+    else
+        btnOpenFuryUi.Text = "Open UI Slashed of Fury"
+        setButtonGradient(btnOpenFuryUi, Color3.fromRGB(56, 68, 96), Color3.fromRGB(36, 44, 64))
+    end
+
     styleToggleButton(spamBtn, "SPAM", state.manualSpamActive)
     styleToggleButton(tiBtn, "TI", state.triggerBotActive)
+    styleActionButton(furyBtn, "SLASHED OF FURY (34x)")
 end
 
 btnAutoParry.MouseButton1Click:Connect(function()
@@ -1434,6 +1521,11 @@ btnOpenTiUi.MouseButton1Click:Connect(function()
     refreshUi()
 end)
 
+btnOpenFuryUi.MouseButton1Click:Connect(function()
+    createFuryUi()
+    refreshUi()
+end)
+
 local clashSpamAcc = 0
 local manualSpamAcc = 0
 local wasTargeted = false
@@ -1442,7 +1534,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
     if state.destroyed then
         return
     end
-    if not state.autoParry and not state.autoSpam and not state.manualSpamActive and not state.triggerBotActive then
+    if not state.autoParry and not state.autoSpam and not state.manualSpamActive and not state.triggerBotActive and not state.furyBurstRunning then
         clashSpamAcc = 0
         manualSpamAcc = 0
         return
@@ -1534,7 +1626,6 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         ballApproachSpeed = math.max(0, vel:Dot(toMe.Unit))
     end
 
-    -- รวมความเร็วที่เดินเข้าหากันด้วยเพื่อกันจังหวะเดินเข้าไปใกล้ไว ๆ
     local closingSpeed = ballApproachSpeed + (myWalkSpeed * 0.65)
     local dropSpeed = math.max(0, -vel.Y)
     local isHighDrop = (ballPos.Y > myPos.Y + 7) and (vel.Y < -6) and (dist < 52)
@@ -1624,6 +1715,7 @@ local function destroyAll()
     state.autoSpam = false
     state.manualSpamActive = false
     state.triggerBotActive = false
+    state.furyBurstRunning = false
     if state.boostFps then
         applyBoostFps(false)
     end
@@ -1642,6 +1734,9 @@ local function destroyAll()
     end
     if tiGui then
         tiGui:Destroy()
+    end
+    if furyGui then
+        furyGui:Destroy()
     end
     if rawget(env, "AutoParryHub") == api then
         rawset(env, "AutoParryHub", nil)
@@ -1680,6 +1775,13 @@ api = {
     OpenTiUi = function()
         createTiUi()
         refreshUi()
+    end,
+    OpenFuryUi = function()
+        createFuryUi()
+        refreshUi()
+    end,
+    TriggerSlashedOfFury = function(count)
+        runSlashedOfFuryBurst(count)
     end,
     Destroy = destroyAll,
 }
