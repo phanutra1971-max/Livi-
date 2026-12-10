@@ -5,7 +5,7 @@ end
 local env = (getgenv and getgenv()) or _G
 
 do
-    local prev = rawget(env, "RealMatchParry")
+    local prev = rawget(env, "AutoParryHub")
     if type(prev) == "table" and type(prev.Destroy) == "function" then
         pcall(prev.Destroy)
     end
@@ -20,50 +20,67 @@ local Workspace = game:GetService("Workspace")
 local localPlayer = Players.LocalPlayer
 local playerGui = localPlayer:WaitForChild("PlayerGui")
 
+local BG_IMAGE = "rbxassetid://6675147490"
+local BG_TRANSPARENCY = 0.65
+
 local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
-local PARRY_COOLDOWN = 0.035
-local CLASH_SPAM_INTERVAL = 0.01
-local CLASH_WINDOW = 0.16
-local CLASH_ENEMY_DIST = 26
+local SPAM_INTERVAL = 0.008
+local PARRY_COOLDOWN = 0.04
+local SPAM_WINDOW = 0.15
+local SPAM_ENEMY_PROXIMITY = 24
+
+local AIM_MODES = { "Camera", "Up", "Back", "Left", "Right", "Random" }
 
 local state = {
-    enabled = true,
+    autoParry = true,
+    autoSpam = true,
+    aimModeIndex = 1,
+    spamUiCreated = false,
+    tiUiCreated = false,
+    manualSpamActive = false,
+    triggerBotActive = false,
     destroyed = false,
     parryCount = 0,
+    spamCount = 0,
     lastParryClock = 0,
-    parryHistory = {},
-    parriedThisSwing = false,
-    lastTargetName = nil,
-    lastBallPart = nil,
+    lastTriggerClock = 0,
+    parryTimestamps = {},
+    parriedThisTurn = false,
+    triggeredThisTurn = false,
     lastApproachSpeed = 0,
-    lastSpeed = 0,
-    lastStatus = "Init...",
+    lastDist = math.huge,
+    lastBallRef = nil,
+    lastStatus = "Ready",
     cachedRefs = nil,
     lastRefCheck = 0,
 }
 
-local function recordParry()
+local function recordParryEvent()
     local now = os.clock()
-    table.insert(state.parryHistory, now)
+    table.insert(state.parryTimestamps, now)
     local kept = {}
-    for _, t in ipairs(state.parryHistory) do
-        if (now - t) <= CLASH_WINDOW then
+    for _, t in ipairs(state.parryTimestamps) do
+        if (now - t) <= SPAM_WINDOW then
             table.insert(kept, t)
         end
     end
-    state.parryHistory = kept
+    state.parryTimestamps = kept
 end
 
-local function hasRapidParries()
+local function hasTwoParriesInWindow()
     local now = os.clock()
     local count = 0
-    for _, t in ipairs(state.parryHistory) do
-        if (now - t) <= CLASH_WINDOW then
+    for _, t in ipairs(state.parryTimestamps) do
+        if (now - t) <= SPAM_WINDOW then
             count += 1
         end
     end
     return count >= 2
+end
+
+local function getAimMode()
+    return AIM_MODES[state.aimModeIndex] or "Camera"
 end
 
 local function typeSafe(v)
@@ -209,7 +226,7 @@ local function resolveRefs(force)
     if not force and state.cachedRefs then
         local c = state.cachedRefs
         if c.u5Tbl and c.pryMod and c.pryMod.Parent ~= nil then
-            if (now - state.lastRefCheck) > 2.0 then
+            if (now - state.lastRefCheck) > 2.5 then
                 state.lastRefCheck = now
                 local _, seqIdx = readBox(c.boxSeq)
                 local k1Buf = readBox(c.boxK1)
@@ -327,6 +344,34 @@ local function getMouseVec(camera)
     return { 0, 0 }
 end
 
+local function getDeflectedCamCFrame(baseCF)
+    local mode = getAimMode()
+    if mode == "Camera" then
+        return baseCF
+    end
+
+    local chosen = mode
+    if chosen == "Random" then
+        local pool = { "Up", "Back", "Left", "Right" }
+        chosen = pool[math.random(1, #pool)]
+    end
+
+    local pos = baseCF.Position
+    if chosen == "Up" then
+        local dir = (baseCF.LookVector + Vector3.new(0, 0.72, 0)).Unit
+        return CFrame.lookAt(pos, pos + dir)
+    elseif chosen == "Back" then
+        return baseCF * CFrame.Angles(0, math.rad(180), 0)
+    elseif chosen == "Left" then
+        local dir = (baseCF.LookVector - baseCF.RightVector * 0.85).Unit
+        return CFrame.lookAt(pos, pos + dir)
+    elseif chosen == "Right" then
+        local dir = (baseCF.LookVector + baseCF.RightVector * 0.85).Unit
+        return CFrame.lookAt(pos, pos + dir)
+    end
+    return baseCF
+end
+
 local function collectAliveTargets(camera)
     local targets = {}
     local alive = Workspace:FindFirstChild("Alive")
@@ -378,10 +423,10 @@ local function syncBir(refs)
     end)
 end
 
-local function fireParry(tag)
+local function fireParryOnce(modeLabel, countAsParryEvent)
     local refs = resolveRefs(false) or resolveRefs(true)
     if not refs then
-        state.lastStatus = "ERR: No PRY"
+        state.lastStatus = "Waiting PRY..."
         return false
     end
 
@@ -406,7 +451,7 @@ local function fireParry(tag)
     then
         refs = resolveRefs(true)
         if not refs then
-            state.lastStatus = "ERR: Bad PRY"
+            state.lastStatus = "Incomplete refs"
             return false
         end
         _, seqIdx = readBox(refs.boxSeq)
@@ -416,7 +461,8 @@ local function fireParry(tag)
     end
 
     local camera = Workspace.CurrentCamera
-    local camCF = camera and camera.CFrame or CFrame.identity
+    local rawCamCF = camera and camera.CFrame or CFrame.identity
+    local camCF = getDeflectedCamCFrame(rawCamCF)
     local mouseVec = getMouseVec(camera)
     local isVR = false
     pcall(function()
@@ -428,7 +474,8 @@ local function fireParry(tag)
         local lookRayCF = camCF
         if camera then
             local ray = camera:ScreenPointToRay(mouseVec[1], mouseVec[2], 0)
-            lookRayCF = CFrame.lookAt(ray.Origin, ray.Origin + ray.Direction)
+            local dir = (camCF.LookVector).Unit
+            lookRayCF = CFrame.lookAt(ray.Origin, ray.Origin + dir)
         end
         payloadArgs = { camCF, lookRayCF, isVR }
         payloadN = 3
@@ -442,7 +489,6 @@ local function fireParry(tag)
         key32 = xorPure(k1Buf, k2Buf)
     end
     if not isBuffer(key32) then
-        state.lastStatus = "ERR: Key"
         return false
     end
 
@@ -452,31 +498,26 @@ local function fireParry(tag)
 
     local okSer, ser = pcall(refs.serializeArgs, table.unpack(payloadArgs, 1, payloadN))
     if not okSer or type(ser) ~= "string" then
-        state.lastStatus = "ERR: Ser"
         return false
     end
 
     local okMsg, msg = pcall(refs.fmtMsg, nextSeq, ts, DEFAULT_TOKEN, ser)
     if not okMsg or type(msg) ~= "string" then
-        state.lastStatus = "ERR: Msg"
         return false
     end
 
     local okMac, digest = pcall(refs.blake2sMac, key32, msg)
     if not okMac or not isBuffer(digest) then
-        state.lastStatus = "ERR: Mac"
         return false
     end
 
     local okB32, mac = pcall(refs.toBase32, digest)
     if not okB32 or type(mac) ~= "string" then
-        state.lastStatus = "ERR: B32"
         return false
     end
 
     local okRand, r32 = pcall(refs.randBuf, 32)
     if not okRand or not isBuffer(r32) then
-        state.lastStatus = "ERR: Rand"
         return false
     end
 
@@ -485,7 +526,6 @@ local function fireParry(tag)
         newK1 = xorPure(key32, r32)
     end
     if not isBuffer(newK1) then
-        state.lastStatus = "ERR: NewK1"
         return false
     end
 
@@ -533,14 +573,19 @@ local function fireParry(tag)
         rawset(refs.boxK1, k1Idx or 4, newK1)
         rawset(refs.boxK2, k2Idx or 4, r32)
         state.lastParryClock = os.clock()
-        state.parryCount += 1
-        recordParry()
-        state.lastStatus = string.format("%s #%d", tag, nextSeq)
+        if modeLabel == "SPAM" or modeLabel == "MSPAM" then
+            state.spamCount += 1
+        else
+            state.parryCount += 1
+            if countAsParryEvent ~= false then
+                recordParryEvent()
+            end
+        end
+        state.lastStatus = string.format("%s[%s] | #%d", modeLabel, getAimMode(), nextSeq)
         syncBir(refs)
         return true
     end
 
-    state.lastStatus = "ERR: Fire"
     return false
 end
 
@@ -550,14 +595,13 @@ local function getMyHRP()
         return nil
     end
     local hrp = char:FindFirstChild("HumanoidRootPart")
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    if hrp and hrp:IsA("BasePart") and (not hum or hum.Health > 0) then
+    if hrp and hrp:IsA("BasePart") then
         return hrp
     end
     return nil
 end
 
-local function extractPart(inst)
+local function extractBallPart(inst)
     if inst:IsA("BasePart") then
         return inst
     elseif inst:IsA("Model") then
@@ -566,28 +610,98 @@ local function extractPart(inst)
     return nil
 end
 
-local function getMatchBall(myPos)
+local function isPartInsideCharacter(part)
+    local model = part:FindFirstAncestorOfClass("Model")
+    if not model then
+        return false
+    end
+    return model:FindFirstChildOfClass("Humanoid") ~= nil
+end
+
+local function isAnyBallCandidate(obj, part)
+    if not part or not part:IsA("BasePart") then
+        return false
+    end
+    if part.Anchored == true or isPartInsideCharacter(part) then
+        return false
+    end
+    if part.Size.Magnitude > 26 then
+        return false
+    end
+
+    local objName = tostring(obj and obj.Name or "")
+    local partName = tostring(part.Name)
+    if (obj and obj:GetAttribute("realBall") ~= nil) or part:GetAttribute("realBall") ~= nil then
+        return true
+    end
+    if (obj and (obj:GetAttribute("target") ~= nil or obj:GetAttribute("Target") ~= nil))
+        or part:GetAttribute("target") ~= nil or part:GetAttribute("Target") ~= nil then
+        return true
+    end
+    if string.find(string.lower(objName), "ball", 1, true) or string.find(string.lower(partName), "ball", 1, true) then
+        return true
+    end
+    if tonumber(objName) ~= nil or tonumber(partName) ~= nil then
+        return true
+    end
+    if part:IsA("Part") and part.Shape == Enum.PartType.Ball then
+        return true
+    end
+    if part:FindFirstChildOfClass("SpecialMesh") and part:FindFirstChildOfClass("SpecialMesh").MeshType == Enum.MeshType.Sphere then
+        return true
+    end
+
+    return false
+end
+
+-- Removed TrainingBalls handling; reads Workspace.Balls first and falls back to Workspace scan
+local function getRealBall(myPos)
     local ballsFolder = Workspace:FindFirstChild("Balls")
-    if not ballsFolder then
-        return nil, nil
+    local bestFolderInst, bestFolderPart = nil, nil
+    local bestFolderScore = math.huge
+
+    if ballsFolder then
+        for _, inst in ipairs(ballsFolder:GetChildren()) do
+            local part = extractBallPart(inst)
+            if part and not part.Anchored then
+                local realAttr = inst:GetAttribute("realBall")
+                if realAttr == nil then
+                    realAttr = part:GetAttribute("realBall")
+                end
+                local dist = myPos and (part.Position - myPos).Magnitude or 0
+                local score = dist - (realAttr == true and 1000 or 0)
+                if score < bestFolderScore then
+                    bestFolderScore = score
+                    bestFolderInst = inst
+                    bestFolderPart = part
+                end
+            end
+        end
+    end
+
+    if bestFolderPart then
+        return bestFolderInst, bestFolderPart
     end
 
     local bestInst, bestPart = nil, nil
     local bestScore = math.huge
 
-    for _, inst in ipairs(ballsFolder:GetChildren()) do
-        local part = extractPart(inst)
-        if part and not part.Anchored then
-            local realAttr = inst:GetAttribute("realBall")
-            if realAttr == nil then
-                realAttr = part:GetAttribute("realBall")
-            end
-            local dist = (part.Position - myPos).Magnitude
-            local score = dist - (realAttr == true and 1000 or 0)
-            if score < bestScore then
-                bestScore = score
-                bestInst = inst
-                bestPart = part
+    for _, desc in ipairs(Workspace:GetDescendants()) do
+        if desc:IsA("BasePart") then
+            local parentObj = desc.Parent
+            if isAnyBallCandidate(parentObj, desc) then
+                local dist = myPos and (desc.Position - myPos).Magnitude or 0
+                if dist < 190 then
+                    local velMag = desc.AssemblyLinearVelocity.Magnitude
+                    local hasTargetAttr = (desc:GetAttribute("target") ~= nil or desc:GetAttribute("Target") ~= nil)
+                        or (parentObj and (parentObj:GetAttribute("target") ~= nil or parentObj:GetAttribute("Target") ~= nil))
+                    local score = dist - (hasTargetAttr and 300 or 0) - (velMag > 2 and 120 or 0)
+                    if score < bestScore then
+                        bestScore = score
+                        bestPart = desc
+                        bestInst = (parentObj and parentObj:IsA("Model") and parentObj ~= Workspace) and parentObj or desc
+                    end
+                end
             end
         end
     end
@@ -595,22 +709,22 @@ local function getMatchBall(myPos)
     return bestInst, bestPart
 end
 
-local function getBallTarget(ballInst, ballPart)
+local function getBallTargetName(ballInst, ballPart)
     for _, obj in ipairs({ ballInst, ballPart }) do
         if obj then
             for _, attrName in ipairs({ "target", "Target", "ballTarget" }) do
-                local val = obj:GetAttribute(attrName)
-                if val ~= nil and tostring(val) ~= "" then
-                    return tostring(val)
+                local attrVal = obj:GetAttribute(attrName)
+                if attrVal ~= nil and tostring(attrVal) ~= "" then
+                    return tostring(attrVal)
                 end
             end
             for _, childName in ipairs({ "Target", "target", "BallTarget" }) do
-                local child = obj:FindFirstChild(childName)
-                if child then
-                    if child:IsA("StringValue") and child.Value ~= "" then
-                        return child.Value
-                    elseif child:IsA("ObjectValue") and child.Value then
-                        return child.Value.Name
+                local valObj = obj:FindFirstChild(childName)
+                if valObj then
+                    if valObj:IsA("StringValue") and valObj.Value ~= "" then
+                        return valObj.Value
+                    elseif valObj:IsA("ObjectValue") and valObj.Value then
+                        return valObj.Value.Name
                     end
                 end
             end
@@ -619,7 +733,34 @@ local function getBallTarget(ballInst, ballPart)
     return nil
 end
 
-local function getClosestAliveEnemyDist(myPos)
+local function isTargetingMe(ballInst, ballPart, ballPos, vel, myPos)
+    local targetName = getBallTargetName(ballInst, ballPart)
+    if targetName ~= nil then
+        if targetName == localPlayer.Name then
+            return true
+        end
+        local alive = Workspace:FindFirstChild("Alive")
+        if alive and alive:FindFirstChild(localPlayer.Name) then
+            return false
+        end
+    end
+
+    local speed = vel.Magnitude
+    if speed > 2.5 then
+        local toMe = myPos - ballPos
+        if toMe.Magnitude > 0.01 then
+            local dot = vel.Unit:Dot(toMe.Unit)
+            local horizOffset = Vector3.new(toMe.X, 0, toMe.Z).Magnitude
+            if ballPos.Y > myPos.Y + 7 and horizOffset < 22 and vel.Y < -5 then
+                return dot >= 0.12
+            end
+            return dot >= 0.28
+        end
+    end
+    return true
+end
+
+local function getNearestEnemyDistance(myPos)
     local alive = Workspace:FindFirstChild("Alive")
     if not alive then
         return math.huge
@@ -640,84 +781,63 @@ local function getClosestAliveEnemyDist(myPos)
     return minDist
 end
 
-local function shouldParryNow(dist, approachSpeed, accel, ping, isHighDrop, dropSpeed)
-    local clampedPing = math.clamp(ping, 0.005, 0.25)
-    local effSpeed = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.94) or approachSpeed)
-    if effSpeed <= 0.6 and not isHighDrop then
-        return false
+local function computeAggressiveParryRadius(dist, approachSpeed, accel, ping, isHighDrop, dropSpeed)
+    local clampedPing = math.clamp(ping, 0.005, 0.28)
+    local effectiveSpeed = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.92) or approachSpeed)
+    local speedBonus = math.max(0, effectiveSpeed - 12) * 0.24
+    local accelBonus = math.max(0, accel) * 0.045
+    local pingLead = effectiveSpeed * clampedPing * 1.2
+    local ttiLead = 0
+    if effectiveSpeed > 20 then
+        local tti = dist / effectiveSpeed
+        if tti <= 0.28 then
+            ttiLead = effectiveSpeed * 0.075
+        end
     end
-
-    local safeSpeed = math.max(effSpeed, 4)
-    local tti = dist / safeSpeed
-    local leadTime = clampedPing + 0.055 + math.clamp(math.max(0, accel) * 0.0005, 0, 0.035)
-    if isHighDrop then
-        leadTime += 0.03
-    end
-
-    local maxTriggerDist = math.clamp(14 + (effSpeed * 0.30) + (clampedPing * effSpeed * 1.15) + (isHighDrop and 7 or 0), 14, 105)
-
-    return (tti <= leadTime and dist <= maxTriggerDist)
-        or (isHighDrop and dist <= math.min(maxTriggerDist, 30) and tti <= (leadTime + 0.035))
+    local dropBonus = isHighDrop and 6.0 or 0
+    local radius = 9.5 + speedBonus + accelBonus + pingLead + ttiLead + dropBonus
+    return math.clamp(radius, 9.5, 130)
 end
 
-for _, name in ipairs({ "RealMatchParryGui", "AutoParryHubGui", "SpamSeparateGui", "TiSeparateGui" }) do
-    local old = playerGui:FindFirstChild(name)
-    if old then
-        old:Destroy()
+local function applyGradient(target, c1, c2, angle)
+    local grad = Instance.new("UIGradient")
+    grad.Color = ColorSequence.new(c1, c2)
+    grad.Rotation = angle or 90
+    grad.Parent = target
+    return grad
+end
+
+local function applyBackgroundImage(container, cornerRadius)
+    if type(BG_IMAGE) ~= "string" or BG_IMAGE == "" then
+        return
+    end
+    local bg = Instance.new("ImageLabel")
+    bg.Name = "CustomBgImage"
+    bg.Size = UDim2.fromScale(1, 1)
+    bg.Position = UDim2.fromScale(0, 0)
+    bg.BackgroundTransparency = 1
+    bg.Image = BG_IMAGE
+    bg.ImageTransparency = math.clamp(BG_TRANSPARENCY or 0.65, 0, 1)
+    bg.ScaleType = Enum.ScaleType.Crop
+    bg.ZIndex = 0
+    bg.Parent = container
+    if cornerRadius then
+        Instance.new("UICorner", bg).CornerRadius = cornerRadius
     end
 end
 
-local gui = Instance.new("ScreenGui")
-gui.Name = "RealMatchParryGui"
-gui.ResetOnSpawn = false
-gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-gui.Parent = playerGui
-
-local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(204, 78)
-frame.Position = UDim2.new(0.02, 0, 0.14, 0)
-frame.BackgroundColor3 = Color3.fromRGB(16, 20, 30)
-frame.BorderSizePixel = 0
-frame.Parent = gui
-Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 12)
-
-local stroke = Instance.new("UIStroke", frame)
-stroke.Color = Color3.fromRGB(85, 150, 255)
-stroke.Thickness = 1.4
-stroke.Transparency = 0.35
-
-local toggleBtn = Instance.new("TextButton")
-toggleBtn.Size = UDim2.new(1, -16, 0, 36)
-toggleBtn.Position = UDim2.fromOffset(8, 8)
-toggleBtn.BorderSizePixel = 0
-toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-toggleBtn.Font = Enum.Font.GothamBold
-toggleBtn.TextSize = 13
-toggleBtn.Parent = frame
-Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 8)
-
-local infoLabel = Instance.new("TextLabel")
-infoLabel.Size = UDim2.new(1, -16, 0, 24)
-infoLabel.Position = UDim2.fromOffset(8, 48)
-infoLabel.BackgroundTransparency = 1
-infoLabel.TextColor3 = Color3.fromRGB(190, 205, 230)
-infoLabel.Font = Enum.Font.GothamMedium
-infoLabel.TextSize = 10
-infoLabel.TextXAlignment = Enum.TextXAlignment.Left
-infoLabel.TextTruncate = Enum.TextTruncate.AtEnd
-infoLabel.Parent = frame
-
-do
+local function makeDraggable(dragHandle, moveTarget)
     local dragging = false
     local dragInput = nil
     local dragStart = nil
     local startPos = nil
 
-    frame.InputBegan:Connect(function(input)
+    dragHandle.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
             dragStart = input.Position
-            startPos = frame.Position
+            startPos = moveTarget.Position
+
             input.Changed:Connect(function()
                 if input.UserInputState == Enum.UserInputState.End then
                     dragging = false
@@ -726,7 +846,7 @@ do
         end
     end)
 
-    frame.InputChanged:Connect(function(input)
+    dragHandle.InputChanged:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
             dragInput = input
         end
@@ -735,7 +855,7 @@ do
     UserInputService.InputChanged:Connect(function(input)
         if dragging and input == dragInput then
             local delta = input.Position - dragStart
-            frame.Position = UDim2.new(
+            moveTarget.Position = UDim2.new(
                 startPos.X.Scale,
                 startPos.X.Offset + delta.X,
                 startPos.Y.Scale,
@@ -745,78 +865,381 @@ do
     end)
 end
 
-local function refreshUi()
-    if state.enabled then
-        toggleBtn.Text = "MATCH PARRY: ON"
-        toggleBtn.BackgroundColor3 = Color3.fromRGB(34, 178, 98)
-    else
-        toggleBtn.Text = "MATCH PARRY: OFF"
-        toggleBtn.BackgroundColor3 = Color3.fromRGB(190, 48, 64)
+for _, name in ipairs({ "AutoParryHubGui", "SpamSeparateGui", "TiSeparateGui", "RealMatchParryGui" }) do
+    local old = playerGui:FindFirstChild(name)
+    if old then
+        old:Destroy()
     end
-    infoLabel.Text = string.format("P:%d | %s", state.parryCount, state.lastStatus)
 end
 
-toggleBtn.MouseButton1Click:Connect(function()
-    state.enabled = not state.enabled
-    state.lastStatus = state.enabled and "MATCH PARRY: ON" or "MATCH PARRY: OFF"
+local spamGui = nil
+local spamBtn = nil
+local tiGui = nil
+local tiBtn = nil
+
+local function styleToggleButton(btn, tagName, isOn)
+    if not btn then
+        return
+    end
+    local grad = btn:FindFirstChildOfClass("UIGradient")
+    if isOn then
+        btn.Text = string.format("%s (ON)", tagName)
+        btn.BackgroundColor3 = Color3.fromRGB(28, 168, 92)
+        if grad then
+            grad.Color = ColorSequence.new(Color3.fromRGB(42, 198, 112), Color3.fromRGB(20, 128, 68))
+        end
+    else
+        btn.Text = string.format("%s (OFF)", tagName)
+        btn.BackgroundColor3 = Color3.fromRGB(178, 42, 56)
+        if grad then
+            grad.Color = ColorSequence.new(Color3.fromRGB(210, 58, 72), Color3.fromRGB(132, 26, 38))
+        end
+    end
+end
+
+local function createSpamUi()
+    if spamGui then
+        return
+    end
+    state.spamUiCreated = true
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "SpamSeparateGui"
+    sg.ResetOnSpawn = false
+    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    sg.Parent = playerGui
+
+    local btn = Instance.new("TextButton")
+    btn.Name = "SpamToggleCard"
+    btn.Size = UDim2.fromOffset(142, 58)
+    btn.Position = UDim2.new(0.14, 0, 0.44, 0)
+    btn.BorderSizePixel = 0
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 15
+    btn.ZIndex = 2
+    btn.Parent = sg
+
+    local r = UDim.new(0, 12)
+    Instance.new("UICorner", btn).CornerRadius = r
+    applyGradient(btn, Color3.fromRGB(210, 58, 72), Color3.fromRGB(132, 26, 38), 90)
+    applyBackgroundImage(btn, r)
+
+    local st = Instance.new("UIStroke", btn)
+    st.Color = Color3.fromRGB(130, 210, 255)
+    st.Transparency = 0.45
+    st.Thickness = 1.5
+
+    makeDraggable(btn, btn)
+
+    btn.MouseButton1Click:Connect(function()
+        state.manualSpamActive = not state.manualSpamActive
+        state.lastStatus = state.manualSpamActive and "SPAM (ON)" or "SPAM (OFF)"
+        styleToggleButton(btn, "SPAM", state.manualSpamActive)
+    end)
+
+    spamGui = sg
+    spamBtn = btn
+    styleToggleButton(spamBtn, "SPAM", state.manualSpamActive)
+end
+
+local function createTiUi()
+    if tiGui then
+        return
+    end
+    state.tiUiCreated = true
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "TiSeparateGui"
+    sg.ResetOnSpawn = false
+    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    sg.Parent = playerGui
+
+    local btn = Instance.new("TextButton")
+    btn.Name = "TiToggleCard"
+    btn.Size = UDim2.fromOffset(142, 58)
+    btn.Position = UDim2.new(0.86, -142, 0.44, 0)
+    btn.BorderSizePixel = 0
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 15
+    btn.ZIndex = 2
+    btn.Parent = sg
+
+    local r = UDim.new(0, 12)
+    Instance.new("UICorner", btn).CornerRadius = r
+    applyGradient(btn, Color3.fromRGB(210, 58, 72), Color3.fromRGB(132, 26, 38), 90)
+    applyBackgroundImage(btn, r)
+
+    local st = Instance.new("UIStroke", btn)
+    st.Color = Color3.fromRGB(130, 210, 255)
+    st.Transparency = 0.45
+    st.Thickness = 1.5
+
+    makeDraggable(btn, btn)
+
+    btn.MouseButton1Click:Connect(function()
+        state.triggerBotActive = not state.triggerBotActive
+        state.triggeredThisTurn = false
+        state.lastStatus = state.triggerBotActive and "TI (ON)" or "TI (OFF)"
+        styleToggleButton(btn, "TI", state.triggerBotActive)
+    end)
+
+    tiGui = sg
+    tiBtn = btn
+    styleToggleButton(tiBtn, "TI", state.triggerBotActive)
+end
+
+local mainGui = Instance.new("ScreenGui")
+mainGui.Name = "AutoParryHubGui"
+mainGui.ResetOnSpawn = false
+mainGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+mainGui.Parent = playerGui
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainFrame"
+mainFrame.Size = UDim2.fromOffset(262, 262)
+mainFrame.Position = UDim2.new(0.5, -131, 0.10, 0)
+mainFrame.BackgroundColor3 = Color3.fromRGB(18, 22, 32)
+mainFrame.BorderSizePixel = 0
+mainFrame.Parent = mainGui
+
+local mainCorner = UDim.new(0, 14)
+Instance.new("UICorner", mainFrame).CornerRadius = mainCorner
+applyGradient(mainFrame, Color3.fromRGB(24, 30, 46), Color3.fromRGB(14, 17, 26), 135)
+applyBackgroundImage(mainFrame, mainCorner)
+
+local mainStroke = Instance.new("UIStroke", mainFrame)
+mainStroke.Color = Color3.fromRGB(88, 145, 255)
+mainStroke.Transparency = 0.35
+mainStroke.Thickness = 1.5
+
+local topBar = Instance.new("Frame")
+topBar.Name = "TopBar"
+topBar.Size = UDim2.new(1, 0, 0, 32)
+topBar.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+topBar.BackgroundTransparency = 0.94
+topBar.BorderSizePixel = 0
+topBar.ZIndex = 2
+topBar.Parent = mainFrame
+Instance.new("UICorner", topBar).CornerRadius = UDim.new(0, 14)
+
+makeDraggable(topBar, mainFrame)
+
+local mainTitle = Instance.new("TextLabel")
+mainTitle.Size = UDim2.new(1, -24, 1, 0)
+mainTitle.Position = UDim2.fromOffset(12, 0)
+mainTitle.BackgroundTransparency = 1
+mainTitle.Text = "PARRY CONTROL HUB"
+mainTitle.TextColor3 = Color3.fromRGB(240, 246, 255)
+mainTitle.Font = Enum.Font.GothamBlack
+mainTitle.TextSize = 13
+mainTitle.TextXAlignment = Enum.TextXAlignment.Left
+mainTitle.ZIndex = 3
+mainTitle.Parent = topBar
+
+local function makeMainButton(yPos)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, -24, 0, 31)
+    btn.Position = UDim2.fromOffset(12, yPos)
+    btn.BorderSizePixel = 0
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 12
+    btn.ZIndex = 3
+    btn.Parent = mainFrame
+
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 9)
+    applyGradient(btn, Color3.fromRGB(255, 255, 255), Color3.fromRGB(215, 220, 235), 90)
+
+    local bStroke = Instance.new("UIStroke", btn)
+    bStroke.Color = Color3.fromRGB(255, 255, 255)
+    bStroke.Transparency = 0.8
+    bStroke.Thickness = 1
+    return btn
+end
+
+local btnAutoParry = makeMainButton(38)
+local btnAutoSpam = makeMainButton(73)
+local btnAimMode = makeMainButton(108)
+local btnOpenSpamUi = makeMainButton(143)
+local btnOpenTiUi = makeMainButton(178)
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1, -24, 0, 24)
+statusLabel.Position = UDim2.fromOffset(12, 226)
+statusLabel.BackgroundTransparency = 1
+statusLabel.TextColor3 = Color3.fromRGB(185, 200, 225)
+statusLabel.Font = Enum.Font.GothamMedium
+statusLabel.TextSize = 11
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+statusLabel.ZIndex = 3
+statusLabel.Parent = mainFrame
+
+local function setButtonGradient(btn, cTop, cBot)
+    btn.BackgroundColor3 = cTop
+    local g = btn:FindFirstChildOfClass("UIGradient")
+    if g then
+        g.Color = ColorSequence.new(cTop, cBot)
+    end
+end
+
+local function refreshUi()
+    if state.autoParry then
+        btnAutoParry.Text = "Auto Parry (ON)"
+        setButtonGradient(btnAutoParry, Color3.fromRGB(40, 192, 108), Color3.fromRGB(22, 128, 68))
+    else
+        btnAutoParry.Text = "Auto Parry (OFF)"
+        setButtonGradient(btnAutoParry, Color3.fromRGB(205, 55, 70), Color3.fromRGB(130, 26, 38))
+    end
+
+    if state.autoSpam then
+        btnAutoSpam.Text = "Auto Spam (ON)"
+        setButtonGradient(btnAutoSpam, Color3.fromRGB(40, 192, 108), Color3.fromRGB(22, 128, 68))
+    else
+        btnAutoSpam.Text = "Auto Spam (OFF)"
+        setButtonGradient(btnAutoSpam, Color3.fromRGB(205, 55, 70), Color3.fromRGB(130, 26, 38))
+    end
+
+    btnAimMode.Text = string.format("Aim / Curve: %s", getAimMode())
+    setButtonGradient(btnAimMode, Color3.fromRGB(128, 72, 218), Color3.fromRGB(78, 40, 148))
+
+    if state.spamUiCreated then
+        btnOpenSpamUi.Text = "UI SPAM: Created"
+        setButtonGradient(btnOpenSpamUi, Color3.fromRGB(66, 135, 245), Color3.fromRGB(38, 84, 178))
+    else
+        btnOpenSpamUi.Text = "Open UI SPAM"
+        setButtonGradient(btnOpenSpamUi, Color3.fromRGB(56, 68, 96), Color3.fromRGB(36, 44, 64))
+    end
+
+    if state.tiUiCreated then
+        btnOpenTiUi.Text = "UI TI: Created"
+        setButtonGradient(btnOpenTiUi, Color3.fromRGB(66, 135, 245), Color3.fromRGB(38, 84, 178))
+    else
+        btnOpenTiUi.Text = "Open UI TI"
+        setButtonGradient(btnOpenTiUi, Color3.fromRGB(56, 68, 96), Color3.fromRGB(36, 44, 64))
+    end
+
+    styleToggleButton(spamBtn, "SPAM", state.manualSpamActive)
+    styleToggleButton(tiBtn, "TI", state.triggerBotActive)
+    statusLabel.Text = string.format("P:%d | S:%d | %s", state.parryCount, state.spamCount, state.lastStatus)
+end
+
+btnAutoParry.MouseButton1Click:Connect(function()
+    state.autoParry = not state.autoParry
+    state.lastStatus = state.autoParry and "AutoParry (ON)" or "AutoParry (OFF)"
     refreshUi()
 end)
 
-local clashAcc = 0
-local lastUiSync = 0
+btnAutoSpam.MouseButton1Click:Connect(function()
+    state.autoSpam = not state.autoSpam
+    state.lastStatus = state.autoSpam and "AutoSpam (ON)" or "AutoSpam (OFF)"
+    refreshUi()
+end)
+
+btnAimMode.MouseButton1Click:Connect(function()
+    state.aimModeIndex += 1
+    if state.aimModeIndex > #AIM_MODES then
+        state.aimModeIndex = 1
+    end
+    state.lastStatus = "Aim: " .. getAimMode()
+    refreshUi()
+end)
+
+btnOpenSpamUi.MouseButton1Click:Connect(function()
+    createSpamUi()
+    refreshUi()
+end)
+
+btnOpenTiUi.MouseButton1Click:Connect(function()
+    createTiUi()
+    refreshUi()
+end)
+
+local clashSpamAcc = 0
+local manualSpamAcc = 0
+local wasTargeted = false
 
 local hbConn = RunService.Heartbeat:Connect(function(dt)
-    if state.destroyed or not state.enabled then
-        clashAcc = 0
+    if state.destroyed then
+        return
+    end
+    if not state.autoParry and not state.autoSpam and not state.manualSpamActive and not state.triggerBotActive then
+        clashSpamAcc = 0
+        manualSpamAcc = 0
         return
     end
 
-    local hrp = getMyHRP()
-    if not hrp then
-        clashAcc = 0
-        state.parriedThisSwing = false
-        state.lastTargetName = nil
-        state.lastBallPart = nil
-        state.lastApproachSpeed = 0
-        state.lastSpeed = 0
-        if (os.clock() - lastUiSync) > 0.2 then
-            lastUiSync = os.clock()
-            state.lastStatus = "No Char/HRP"
+    if state.manualSpamActive then
+        manualSpamAcc += dt
+        if manualSpamAcc >= SPAM_INTERVAL then
+            manualSpamAcc -= SPAM_INTERVAL
+            if manualSpamAcc >= SPAM_INTERVAL then
+                manualSpamAcc = 0
+            end
+            pcall(fireParryOnce, "MSPAM", false)
             refreshUi()
         end
+    else
+        manualSpamAcc = 0
+    end
+
+    local myHrp = getMyHRP()
+    if not myHrp then
+        clashSpamAcc = 0
+        wasTargeted = false
+        state.parriedThisTurn = false
+        state.triggeredThisTurn = false
+        state.lastApproachSpeed = 0
+        state.lastDist = math.huge
         return
     end
 
-    local myPos = hrp.Position
-    local ballInst, ballPart = getMatchBall(myPos)
+    local myPos = myHrp.Position
+    local ballInst, ballPart = getRealBall(myPos)
     if not ballPart then
-        clashAcc = 0
-        state.parriedThisSwing = false
-        state.lastTargetName = nil
-        state.lastBallPart = nil
+        clashSpamAcc = 0
+        wasTargeted = false
+        state.parriedThisTurn = false
+        state.triggeredThisTurn = false
         state.lastApproachSpeed = 0
-        state.lastSpeed = 0
-        if (os.clock() - lastUiSync) > 0.2 then
-            lastUiSync = os.clock()
-            state.lastStatus = "No Ball in Balls"
-            refreshUi()
-        end
+        state.lastDist = math.huge
+        state.lastBallRef = nil
         return
     end
 
-    local targetName = getBallTarget(ballInst, ballPart)
+    if state.lastBallRef ~= ballPart then
+        state.lastBallRef = ballPart
+        state.parriedThisTurn = false
+        state.triggeredThisTurn = false
+        state.lastApproachSpeed = 0
+        state.lastDist = math.huge
+    end
+
     local ballPos = ballPart.Position
     local vel = ballPart.AssemblyLinearVelocity
     local speed = vel.Magnitude
     local toMe = myPos - ballPos
     local dist = toMe.Magnitude
 
-    if state.lastBallPart ~= ballPart or state.lastTargetName ~= targetName then
-        state.parriedThisSwing = false
-        state.lastBallPart = ballPart
-        state.lastTargetName = targetName
+    local targeted = isTargetingMe(ballInst, ballPart, ballPos, vel, myPos)
+    if not targeted then
+        clashSpamAcc = 0
+        wasTargeted = false
+        state.parriedThisTurn = false
+        state.triggeredThisTurn = false
         state.lastApproachSpeed = 0
-        state.lastSpeed = speed
+        state.lastDist = dist
+        return
+    end
+
+    if not wasTargeted then
+        wasTargeted = true
+        state.parriedThisTurn = false
+        state.triggeredThisTurn = false
+        state.lastApproachSpeed = 0
+        state.lastDist = dist
     end
 
     local approachSpeed = 0
@@ -825,100 +1248,136 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
     end
 
     local dropSpeed = math.max(0, -vel.Y)
-    local isHighDrop = (ballPos.Y > myPos.Y + 5) and (vel.Y < -3) and (dist < 65)
-    local effApproach = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.94) or approachSpeed)
+    local isHighDrop = (ballPos.Y > myPos.Y + 7) and (vel.Y < -5) and (dist < 62)
+    local effectiveApproach = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.9) or approachSpeed)
 
-    if state.parriedThisSwing and dist < 42 and (effApproach > state.lastApproachSpeed * 1.25 + 8 or speed > state.lastSpeed * 1.3 + 10) then
-        state.parriedThisSwing = false
+    if state.parriedThisTurn and (effectiveApproach > state.lastApproachSpeed * 1.3 + 12) and dist < 48 then
+        state.parriedThisTurn = false
+    end
+
+    if state.triggerBotActive and not state.triggeredThisTurn and (effectiveApproach > 4 or speed > 10) then
+        if (os.clock() - state.lastTriggerClock) >= 0.04 then
+            local fired = pcall(fireParryOnce, "TI", true)
+            if fired then
+                state.triggeredThisTurn = true
+                state.parriedThisTurn = true
+                state.lastTriggerClock = os.clock()
+            end
+            refreshUi()
+        end
     end
 
     local accel = 0
     if dt > 0 and state.lastApproachSpeed > 0 then
-        accel = (effApproach - state.lastApproachSpeed) / dt
+        accel = (effectiveApproach - state.lastApproachSpeed) / dt
     end
-    state.lastApproachSpeed = effApproach
-    state.lastSpeed = speed
+    state.lastApproachSpeed = effectiveApproach
+    state.lastDist = dist
 
-    -- Only skip if target is explicitly set to someone else AND ball is not moving strongly toward us
-    if targetName ~= nil and targetName ~= "" and targetName ~= localPlayer.Name and effApproach < 25 then
-        if (os.clock() - lastUiSync) > 0.25 then
-            lastUiSync = os.clock()
-            state.lastStatus = string.format("Tgt:%s D:%.0f", targetName, dist)
-            refreshUi()
-        end
-        return
-    end
-
-    if (os.clock() - lastUiSync) > 0.2 then
-        lastUiSync = os.clock()
-        state.lastStatus = string.format("D:%.0f V:%.0f T:%s", dist, effApproach, tostring(targetName or "Nil"))
-        refreshUi()
-    end
-
+    local enemyDist = getNearestEnemyDistance(myPos)
     local ping = 0.05
     pcall(function()
         ping = localPlayer:GetNetworkPing()
     end)
 
-    local enemyDist = getClosestAliveEnemyDist(myPos)
-    local inCloseClash = (enemyDist <= CLASH_ENEMY_DIST) and hasRapidParries() and (dist <= 30)
+    local dynamicRadius = computeAggressiveParryRadius(dist, effectiveApproach, accel, ping, isHighDrop, dropSpeed)
 
-    if inCloseClash then
-        clashAcc += dt
-        if clashAcc >= CLASH_SPAM_INTERVAL then
-            clashAcc -= CLASH_SPAM_INTERVAL
-            if clashAcc >= CLASH_SPAM_INTERVAL then
-                clashAcc = 0
+    local enemyNearby = (enemyDist <= SPAM_ENEMY_PROXIMITY)
+    local spamBallRange = math.clamp(24 + (speed * 0.09), 24, 42)
+    local inSpamClash = state.autoSpam
+        and enemyNearby
+        and hasTwoParriesInWindow()
+        and (dist <= spamBallRange)
+
+    if inSpamClash then
+        clashSpamAcc += dt
+        if clashSpamAcc >= SPAM_INTERVAL then
+            clashSpamAcc -= SPAM_INTERVAL
+            if clashSpamAcc >= SPAM_INTERVAL then
+                clashSpamAcc = 0
             end
-            if (os.clock() - state.lastParryClock) >= PARRY_COOLDOWN then
-                if pcall(fireParry, "CLASH") then
-                    state.parriedThisSwing = true
-                    refreshUi()
-                end
-            end
+            pcall(fireParryOnce, "SPAM", false)
+            refreshUi()
         end
         return
     else
-        clashAcc = 0
+        clashSpamAcc = 0
     end
 
-    if not state.parriedThisSwing then
-        if shouldParryNow(dist, effApproach, accel, ping, isHighDrop, dropSpeed) and (os.clock() - state.lastParryClock) >= PARRY_COOLDOWN then
-            if pcall(fireParry, isHighDrop and "DROP" or "PARRY") then
-                state.parriedThisSwing = true
+    if state.autoParry and not state.parriedThisTurn and effectiveApproach > 0.8 then
+        local predictedDist = math.max(0, dist - (effectiveApproach * math.clamp(ping, 0.005, 0.26)))
+        local dropTrigger = isHighDrop and (dist <= math.max(dynamicRadius, 24))
+
+        if dist <= dynamicRadius or predictedDist <= (dynamicRadius * 0.95) or dropTrigger then
+            local cooldownPassed = (os.clock() - state.lastParryClock) >= PARRY_COOLDOWN
+            if cooldownPassed then
+                local fired = pcall(fireParryOnce, isHighDrop and "DROP_PARRY" or string.format("PARRY(R:%.0f)", dynamicRadius), true)
+                if fired then
+                    state.parriedThisTurn = true
+                end
                 refreshUi()
             end
         end
     end
 end)
 
-local function destroy()
+local function destroyAll()
     if state.destroyed then
         return
     end
     state.destroyed = true
-    state.enabled = false
+    state.autoParry = false
+    state.autoSpam = false
+    state.manualSpamActive = false
+    state.triggerBotActive = false
     if hbConn then
         hbConn:Disconnect()
         hbConn = nil
     end
-    if gui then
-        gui:Destroy()
+    if mainGui then
+        mainGui:Destroy()
     end
-    if rawget(env, "RealMatchParry") == api then
-        rawset(env, "RealMatchParry", nil)
+    if spamGui then
+        spamGui:Destroy()
+    end
+    if tiGui then
+        tiGui:Destroy()
+    end
+    if rawget(env, "AutoParryHub") == api then
+        rawset(env, "AutoParryHub", nil)
     end
 end
 
 api = {
-    SetEnabled = function(v)
-        state.enabled = (v == true)
+    SetAutoParry = function(v)
+        state.autoParry = (v == true)
         refreshUi()
     end,
-    Destroy = destroy,
+    SetAutoSpam = function(v)
+        state.autoSpam = (v == true)
+        refreshUi()
+    end,
+    SetAimMode = function(modeName)
+        for i, m in ipairs(AIM_MODES) do
+            if string.lower(m) == string.lower(tostring(modeName)) then
+                state.aimModeIndex = i
+                refreshUi()
+                break
+            end
+        end
+    end,
+    OpenSpamUi = function()
+        createSpamUi()
+        refreshUi()
+    end,
+    OpenTiUi = function()
+        createTiUi()
+        refreshUi()
+    end,
+    Destroy = destroyAll,
 }
 
-rawset(env, "RealMatchParry", api)
+rawset(env, "AutoParryHub", api)
 resolveRefs(true)
 refreshUi()
 return api
