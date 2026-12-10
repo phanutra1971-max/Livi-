@@ -16,15 +16,10 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
-local Lighting = game:GetService("Lighting")
 local TeleportService = game:GetService("TeleportService")
 
 local localPlayer = Players.LocalPlayer
 local playerGui = localPlayer:WaitForChild("PlayerGui")
-
--- Supports direct image URL (https://...), API/CDN image URL, numeric ID, or "rbxassetid://ID"
-local BG_IMAGE = "https://i.ibb.co/kstfvFPQ/4097491b-a3e0-438d-a785-65b5dfee2645.jpg"
-local BG_TRANSPARENCY = 0.55
 
 local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
@@ -39,9 +34,6 @@ local state = {
     autoParry = true,
     autoSpam = true,
     aimModeIndex = 1,
-    boostFps = false,
-    boostPing = false,
-    spoofPc = false,
     spamUiCreated = false,
     tiUiCreated = false,
     manualSpamActive = false,
@@ -52,6 +44,8 @@ local state = {
     spamCount = 0,
     lastParryClock = 0,
     lastTriggerClock = 0,
+    lastUiSyncClock = 0,
+    uiDirty = false,
     parryTimestamps = {},
     parriedThisTurn = false,
     triggeredThisTurn = false,
@@ -63,8 +57,11 @@ local state = {
     lastStatus = "Ready",
     cachedRefs = nil,
     lastRefCheck = 0,
-    savedLighting = nil,
 }
+
+local function markUiDirty()
+    state.uiDirty = true
+end
 
 local function recordParryEvent()
     local now = os.clock()
@@ -485,7 +482,7 @@ local function syncBir(refs)
     local okIn, lastIn = pcall(function()
         return UserInputService:GetLastInputType()
     end)
-    if not state.spoofPc and okIn then
+    if okIn then
         if lastIn == Enum.UserInputType.Touch then
             argName = "Touch"
         elseif lastIn == Enum.UserInputType.Keyboard then
@@ -503,6 +500,7 @@ local function fireParryOnce(modeLabel, countAsParryEvent)
     local refs = resolveRefs(false) or resolveRefs(true)
     if not refs then
         state.lastStatus = "Waiting PRY..."
+        markUiDirty()
         return false
     end
 
@@ -528,6 +526,7 @@ local function fireParryOnce(modeLabel, countAsParryEvent)
         refs = resolveRefs(true)
         if not refs then
             state.lastStatus = "Incomplete refs"
+            markUiDirty()
             return false
         end
         _, seqIdx = readBox(refs.boxSeq)
@@ -658,6 +657,7 @@ local function fireParryOnce(modeLabel, countAsParryEvent)
             end
         end
         state.lastStatus = string.format("%s[%s] | #%d", modeLabel, getAimMode(), nextSeq)
+        markUiDirty()
         syncBir(refs)
         return true
     end
@@ -835,108 +835,9 @@ local function computeFastParryRadius(dist, approachSpeed, speed, accel, ping, i
     return math.clamp(radius, 7.2, 95)
 end
 
-local function applyBoostFps(enabled)
-    state.boostFps = (enabled == true)
-    if state.boostFps then
-        if not state.savedLighting then
-            state.savedLighting = {
-                GlobalShadows = Lighting.GlobalShadows,
-                Brightness = Lighting.Brightness,
-                EnvironmentSpecularScale = Lighting.EnvironmentSpecularScale,
-                EnvironmentDiffuseScale = Lighting.EnvironmentDiffuseScale,
-            }
-        end
-        pcall(function()
-            Lighting.GlobalShadows = false
-            Lighting.EnvironmentSpecularScale = 0
-            Lighting.EnvironmentDiffuseScale = 0
-        end)
-        pcall(function()
-            if UserSettings then
-                local gs = UserSettings():GetService("UserGameSettings")
-                if gs then
-                    gs.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1
-                end
-            end
-        end)
-        for _, desc in ipairs(Workspace:GetDescendants()) do
-            if desc:IsA("ParticleEmitter") or desc:IsA("Trail") or desc:IsA("Beam") then
-                pcall(function()
-                    desc.Enabled = false
-                end)
-            elseif desc:IsA("Explosion") then
-                pcall(function()
-                    desc.BlastPressure = 0
-                end)
-            end
-        end
-    else
-        if state.savedLighting then
-            pcall(function()
-                Lighting.GlobalShadows = state.savedLighting.GlobalShadows
-                Lighting.Brightness = state.savedLighting.Brightness
-                Lighting.EnvironmentSpecularScale = state.savedLighting.EnvironmentSpecularScale
-                Lighting.EnvironmentDiffuseScale = state.savedLighting.EnvironmentDiffuseScale
-            end)
-        end
-        for _, desc in ipairs(Workspace:GetDescendants()) do
-            if desc:IsA("ParticleEmitter") or desc:IsA("Trail") or desc:IsA("Beam") then
-                pcall(function()
-                    desc.Enabled = true
-                end)
-            end
-        end
-    end
-end
-
-local function applyBoostPing(enabled)
-    state.boostPing = (enabled == true)
-    if state.boostPing then
-        pcall(function()
-            if settings then
-                local net = settings():GetService("NetworkSettings")
-                if net then
-                    net.IncomingReplicationLag = 0
-                end
-            end
-        end)
-        pcall(function()
-            local char = localPlayer.Character
-            local hum = char and char:FindFirstChildOfClass("Humanoid")
-            if hum then
-                hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
-                hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
-            end
-        end)
-    end
-end
-
-local function applySpoofPc(enabled)
-    state.spoofPc = (enabled == true)
-    if state.spoofPc then
-        pcall(function()
-            UserInputService.MouseEnabled = true
-            UserInputService.KeyboardEnabled = true
-            UserInputService.TouchEnabled = false
-            UserInputService.GamepadEnabled = false
-        end)
-        local refs = resolveRefs(false)
-        if refs then
-            pcall(function()
-                local birMod = refs.birMod
-                if birMod then
-                    local okReq, bir = safeRequire(birMod)
-                    if okReq and type(bir) == "table" and type(rawget(bir, "Send")) == "function" then
-                        bir:Send("Mouse")
-                    end
-                end
-            end)
-        end
-    end
-end
-
 local function rejoinCurrentServer()
     state.lastStatus = "Rejoining..."
+    markUiDirty()
     local placeId = game.PlaceId
     local jobId = game.JobId
     local ok = pcall(function()
@@ -953,80 +854,12 @@ local function rejoinCurrentServer()
     end
 end
 
--- Resolve direct image URLs / CDN / API image endpoints into Roblox-usable asset IDs or custom assets
-local function resolveImageSource(img)
-    if type(img) ~= "string" then
-        return ""
-    end
-    local trimmed = string.match(img, "^%s*(.-)%s*$") or ""
-    if trimmed == "" then
-        return ""
-    end
-    if tonumber(trimmed) then
-        return "rbxassetid://" .. trimmed
-    end
-    if string.match(trimmed, "^https?://") then
-        local reqFn = request or (syn and syn.request) or (http and http.request)
-        if getcustomasset and writefile and (http_get or reqFn) then
-            local okFetch, body = pcall(function()
-                if reqFn then
-                    local resp = reqFn({
-                        Url = trimmed,
-                        Method = "GET",
-                        Headers = {
-                            ["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                            ["Accept"] = "image/*,*/*;q=0.8",
-                        },
-                    })
-                    return resp and (resp.Body or resp.body)
-                end
-                if http_get then
-                    return http_get(trimmed)
-                end
-                return nil
-            end)
-            if okFetch and type(body) == "string" and #body > 32 then
-                local fileName = "parry_bg_web.png"
-                local okWrite = pcall(writefile, fileName, body)
-                if okWrite then
-                    local okAsset, assetUri = pcall(getcustomasset, fileName)
-                    if okAsset and type(assetUri) == "string" and assetUri ~= "" then
-                        return assetUri
-                    end
-                end
-            end
-        end
-        return trimmed
-    end
-    return trimmed
-end
-
 local function applyGradient(target, c1, c2, angle)
     local grad = Instance.new("UIGradient")
     grad.Color = ColorSequence.new(c1, c2)
     grad.Rotation = angle or 90
     grad.Parent = target
     return grad
-end
-
-local function applyBackgroundImage(container, cornerRadius)
-    local resolvedImg = resolveImageSource(BG_IMAGE)
-    if resolvedImg == "" then
-        return
-    end
-    local bg = Instance.new("ImageLabel")
-    bg.Name = "CustomBgImage"
-    bg.Size = UDim2.fromScale(1, 1)
-    bg.Position = UDim2.fromScale(0, 0)
-    bg.BackgroundTransparency = 1
-    bg.Image = resolvedImg
-    bg.ImageTransparency = math.clamp(BG_TRANSPARENCY or 0.55, 0, 1)
-    bg.ScaleType = Enum.ScaleType.Crop
-    bg.ZIndex = 1
-    bg.Parent = container
-    if cornerRadius then
-        Instance.new("UICorner", bg).CornerRadius = cornerRadius
-    end
 end
 
 local function makeFrameDraggable(dragHandle, moveTarget, ignoreButtons)
@@ -1189,10 +1022,10 @@ local quickToggleBtn = Instance.new("TextButton")
 quickToggleBtn.Name = "OpenCloseHubBtn"
 quickToggleBtn.Size = UDim2.fromOffset(96, 32)
 quickToggleBtn.Position = UDim2.new(0.02, 0, 0.04, 0)
-quickToggleBtn.BackgroundColor3 = Color3.fromRGB(36, 48, 76)
+quickToggleBtn.BackgroundColor3 = Color3.fromRGB(32, 36, 48)
 quickToggleBtn.BorderSizePixel = 0
 quickToggleBtn.Text = "UI: ON/OFF"
-quickToggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+quickToggleBtn.TextColor3 = Color3.fromRGB(240, 245, 255)
 quickToggleBtn.Font = Enum.Font.GothamBold
 quickToggleBtn.TextSize = 12
 quickToggleBtn.ZIndex = 10
@@ -1200,7 +1033,7 @@ quickToggleBtn.Parent = quickToggleGui
 Instance.new("UICorner", quickToggleBtn).CornerRadius = UDim.new(0, 8)
 
 local qtStroke = Instance.new("UIStroke", quickToggleBtn)
-qtStroke.Color = Color3.fromRGB(110, 175, 255)
+qtStroke.Color = Color3.fromRGB(90, 110, 150)
 qtStroke.Thickness = 1.2
 qtStroke.Transparency = 0.35
 
@@ -1232,10 +1065,8 @@ local function createSpamUi()
     btn.ZIndex = 3
     btn.Parent = sg
 
-    local r = UDim.new(0, 12)
-    Instance.new("UICorner", btn).CornerRadius = r
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 12)
     applyGradient(btn, Color3.fromRGB(210, 58, 72), Color3.fromRGB(132, 26, 38), 90)
-    applyBackgroundImage(btn, r)
 
     local st = Instance.new("UIStroke", btn)
     st.Color = Color3.fromRGB(130, 210, 255)
@@ -1246,6 +1077,7 @@ local function createSpamUi()
         state.manualSpamActive = not state.manualSpamActive
         state.lastStatus = state.manualSpamActive and "SPAM (ON)" or "SPAM (OFF)"
         styleToggleButton(btn, "SPAM", state.manualSpamActive)
+        markUiDirty()
     end)
 
     spamGui = sg
@@ -1277,10 +1109,8 @@ local function createTiUi()
     btn.ZIndex = 3
     btn.Parent = sg
 
-    local r = UDim.new(0, 12)
-    Instance.new("UICorner", btn).CornerRadius = r
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 12)
     applyGradient(btn, Color3.fromRGB(210, 58, 72), Color3.fromRGB(132, 26, 38), 90)
-    applyBackgroundImage(btn, r)
 
     local st = Instance.new("UIStroke", btn)
     st.Color = Color3.fromRGB(130, 210, 255)
@@ -1292,6 +1122,7 @@ local function createTiUi()
         state.triggeredThisTurn = false
         state.lastStatus = state.triggerBotActive and "TI (ON)" or "TI (OFF)"
         styleToggleButton(btn, "TI", state.triggerBotActive)
+        markUiDirty()
     end)
 
     tiGui = sg
@@ -1307,28 +1138,25 @@ mainGui.Parent = playerGui
 
 mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainFrame"
-mainFrame.Size = UDim2.fromOffset(276, 408)
+mainFrame.Size = UDim2.fromOffset(276, 306)
 mainFrame.Position = UDim2.new(0.5, -138, 0.08, 0)
-mainFrame.BackgroundColor3 = Color3.fromRGB(18, 22, 32)
+mainFrame.BackgroundColor3 = Color3.fromRGB(20, 24, 34)
 mainFrame.BorderSizePixel = 0
 mainFrame.Active = true
 mainFrame.Parent = mainGui
 
-local mainCorner = UDim.new(0, 14)
-Instance.new("UICorner", mainFrame).CornerRadius = mainCorner
-applyGradient(mainFrame, Color3.fromRGB(24, 30, 46), Color3.fromRGB(14, 17, 26), 135)
-applyBackgroundImage(mainFrame, mainCorner)
+Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 14)
+applyGradient(mainFrame, Color3.fromRGB(24, 29, 42), Color3.fromRGB(16, 19, 28), 135)
 
 local mainStroke = Instance.new("UIStroke", mainFrame)
-mainStroke.Color = Color3.fromRGB(88, 145, 255)
+mainStroke.Color = Color3.fromRGB(75, 95, 135)
 mainStroke.Transparency = 0.35
 mainStroke.Thickness = 1.5
 
 local topBar = Instance.new("Frame")
 topBar.Name = "TopBar"
 topBar.Size = UDim2.new(1, 0, 0, 34)
-topBar.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
-topBar.BackgroundTransparency = 0.92
+topBar.BackgroundColor3 = Color3.fromRGB(32, 38, 54)
 topBar.BorderSizePixel = 0
 topBar.Active = true
 topBar.ZIndex = 3
@@ -1383,7 +1211,7 @@ local function makeMainButton(yPos)
 
     local bStroke = Instance.new("UIStroke", btn)
     bStroke.Color = Color3.fromRGB(255, 255, 255)
-    bStroke.Transparency = 0.8
+    bStroke.Transparency = 0.85
     bStroke.Thickness = 1
     return btn
 end
@@ -1391,17 +1219,14 @@ end
 local btnAutoParry = makeMainButton(40)
 local btnAutoSpam = makeMainButton(74)
 local btnAimMode = makeMainButton(108)
-local btnBoostFps = makeMainButton(142)
-local btnBoostPing = makeMainButton(176)
-local btnSpoofPc = makeMainButton(210)
-local btnRejoin = makeMainButton(244)
-local btnOpenSpamUi = makeMainButton(278)
-local btnOpenTiUi = makeMainButton(312)
-local btnTogglePanel = makeMainButton(346)
+local btnRejoin = makeMainButton(142)
+local btnOpenSpamUi = makeMainButton(176)
+local btnOpenTiUi = makeMainButton(210)
+local btnTogglePanel = makeMainButton(244)
 
 local statusLabel = Instance.new("TextLabel")
 statusLabel.Size = UDim2.new(1, -24, 0, 24)
-statusLabel.Position = UDim2.fromOffset(12, 380)
+statusLabel.Position = UDim2.fromOffset(12, 278)
 statusLabel.BackgroundTransparency = 1
 statusLabel.TextColor3 = Color3.fromRGB(185, 200, 225)
 statusLabel.Font = Enum.Font.GothamMedium
@@ -1420,6 +1245,9 @@ local function setButtonGradient(btn, cTop, cBot)
 end
 
 local function refreshUi()
+    state.uiDirty = false
+    state.lastUiSyncClock = os.clock()
+
     if state.autoParry then
         btnAutoParry.Text = "Auto Parry (ON)"
         setButtonGradient(btnAutoParry, Color3.fromRGB(40, 192, 108), Color3.fromRGB(22, 128, 68))
@@ -1439,31 +1267,7 @@ local function refreshUi()
     btnAimMode.Text = string.format("Aim / Curve: %s", getAimMode())
     setButtonGradient(btnAimMode, Color3.fromRGB(128, 72, 218), Color3.fromRGB(78, 40, 148))
 
-    if state.boostFps then
-        btnBoostFps.Text = "Boost FPS (ON)"
-        setButtonGradient(btnBoostFps, Color3.fromRGB(40, 192, 108), Color3.fromRGB(22, 128, 68))
-    else
-        btnBoostFps.Text = "Boost FPS (OFF)"
-        setButtonGradient(btnBoostFps, Color3.fromRGB(56, 68, 96), Color3.fromRGB(36, 44, 64))
-    end
-
-    if state.boostPing then
-        btnBoostPing.Text = "Boost Ping (ON)"
-        setButtonGradient(btnBoostPing, Color3.fromRGB(40, 192, 108), Color3.fromRGB(22, 128, 68))
-    else
-        btnBoostPing.Text = "Boost Ping (OFF)"
-        setButtonGradient(btnBoostPing, Color3.fromRGB(56, 68, 96), Color3.fromRGB(36, 44, 64))
-    end
-
-    if state.spoofPc then
-        btnSpoofPc.Text = "Spoof PC (ON)"
-        setButtonGradient(btnSpoofPc, Color3.fromRGB(40, 192, 108), Color3.fromRGB(22, 128, 68))
-    else
-        btnSpoofPc.Text = "Spoof PC (OFF)"
-        setButtonGradient(btnSpoofPc, Color3.fromRGB(56, 68, 96), Color3.fromRGB(36, 44, 64))
-    end
-
-    btnRejoin.Text = "Rejoin Room (Apply Spoof)"
+    btnRejoin.Text = "Rejoin Room"
     setButtonGradient(btnRejoin, Color3.fromRGB(218, 125, 36), Color3.fromRGB(154, 78, 18))
 
     if state.spamUiCreated then
@@ -1511,24 +1315,6 @@ btnAimMode.MouseButton1Click:Connect(function()
     refreshUi()
 end)
 
-btnBoostFps.MouseButton1Click:Connect(function()
-    applyBoostFps(not state.boostFps)
-    state.lastStatus = state.boostFps and "Boost FPS (ON)" or "Boost FPS (OFF)"
-    refreshUi()
-end)
-
-btnBoostPing.MouseButton1Click:Connect(function()
-    applyBoostPing(not state.boostPing)
-    state.lastStatus = state.boostPing and "Boost Ping (ON)" or "Boost Ping (OFF)"
-    refreshUi()
-end)
-
-btnSpoofPc.MouseButton1Click:Connect(function()
-    applySpoofPc(not state.spoofPc)
-    state.lastStatus = state.spoofPc and "Spoof PC (ON)" or "Spoof PC (OFF)"
-    refreshUi()
-end)
-
 btnRejoin.MouseButton1Click:Connect(function()
     rejoinCurrentServer()
     refreshUi()
@@ -1559,6 +1345,9 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
     if not state.autoParry and not state.autoSpam and not state.manualSpamActive and not state.triggerBotActive then
         clashSpamAcc = 0
         manualSpamAcc = 0
+        if state.uiDirty and (os.clock() - state.lastUiSyncClock) >= 0.08 then
+            refreshUi()
+        end
         return
     end
 
@@ -1570,7 +1359,6 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
                 manualSpamAcc = 0
             end
             pcall(fireParryOnce, "MSPAM", false)
-            refreshUi()
         end
     else
         manualSpamAcc = 0
@@ -1585,6 +1373,9 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.lastApproachSpeed = 0
         state.lastVelMag = 0
         state.lastDist = math.huge
+        if state.uiDirty and (os.clock() - state.lastUiSyncClock) >= 0.08 then
+            refreshUi()
+        end
         return
     end
 
@@ -1599,6 +1390,9 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.lastVelMag = 0
         state.lastDist = math.huge
         state.lastBallRef = nil
+        if state.uiDirty and (os.clock() - state.lastUiSyncClock) >= 0.08 then
+            refreshUi()
+        end
         return
     end
 
@@ -1626,6 +1420,9 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.lastApproachSpeed = 0
         state.lastVelMag = speed
         state.lastDist = dist
+        if state.uiDirty and (os.clock() - state.lastUiSyncClock) >= 0.08 then
+            refreshUi()
+        end
         return
     end
 
@@ -1661,7 +1458,6 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
                 state.parriedThisTurn = true
                 state.lastTriggerClock = os.clock()
             end
-            refreshUi()
         end
     end
 
@@ -1706,29 +1502,29 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
                 clashSpamAcc = 0
             end
             pcall(fireParryOnce, "SPAM", false)
-            refreshUi()
         end
-        return
     else
         clashSpamAcc = 0
-    end
+        if state.autoParry and not state.parriedThisTurn and (effectiveApproach > 3.0 or isHighDrop) then
+            local predictedDist = math.max(0, dist - (effectiveApproach * math.clamp(ping * 0.85, 0.005, 0.22)))
+            local dropTrigger = isHighDrop and (dist <= math.max(dynamicRadius, 18))
 
-    if state.autoParry and not state.parriedThisTurn and (effectiveApproach > 3.0 or isHighDrop) then
-        local predictedDist = math.max(0, dist - (effectiveApproach * math.clamp(ping * 0.85, 0.005, 0.22)))
-        local dropTrigger = isHighDrop and (dist <= math.max(dynamicRadius, 18))
-
-        if dist <= dynamicRadius or predictedDist <= (dynamicRadius * 0.92) or dropTrigger then
-            local cooldownPassed = (os.clock() - state.lastParryClock) >= PARRY_COOLDOWN
-            if cooldownPassed then
-                local tagLabel = speedSurge and string.format("SURGE(R:%.0f)", dynamicRadius)
-                    or (isHighDrop and "DROP_PARRY" or string.format("PARRY(R:%.0f)", dynamicRadius))
-                local fired = pcall(fireParryOnce, tagLabel, true)
-                if fired then
-                    state.parriedThisTurn = true
+            if dist <= dynamicRadius or predictedDist <= (dynamicRadius * 0.92) or dropTrigger then
+                local cooldownPassed = (os.clock() - state.lastParryClock) >= PARRY_COOLDOWN
+                if cooldownPassed then
+                    local tagLabel = speedSurge and string.format("SURGE(R:%.0f)", dynamicRadius)
+                        or (isHighDrop and "DROP_PARRY" or string.format("PARRY(R:%.0f)", dynamicRadius))
+                    local fired = pcall(fireParryOnce, tagLabel, true)
+                    if fired then
+                        state.parriedThisTurn = true
+                    end
                 end
-                refreshUi()
             end
         end
+    end
+
+    if state.uiDirty and (os.clock() - state.lastUiSyncClock) >= 0.08 then
+        refreshUi()
     end
 end)
 
@@ -1741,9 +1537,6 @@ local function destroyAll()
     state.autoSpam = false
     state.manualSpamActive = false
     state.triggerBotActive = false
-    if state.boostFps then
-        applyBoostFps(false)
-    end
     if hbConn then
         hbConn:Disconnect()
         hbConn = nil
@@ -1782,18 +1575,6 @@ api = {
                 break
             end
         end
-    end,
-    SetBoostFps = function(v)
-        applyBoostFps(v)
-        refreshUi()
-    end,
-    SetBoostPing = function(v)
-        applyBoostPing(v)
-        refreshUi()
-    end,
-    SetSpoofPc = function(v)
-        applySpoofPc(v)
-        refreshUi()
     end,
     Rejoin = rejoinCurrentServer,
     SetVisible = function(v)
