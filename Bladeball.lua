@@ -21,8 +21,8 @@ local localPlayer = Players.LocalPlayer
 local playerGui = localPlayer:WaitForChild("PlayerGui")
 
 local DEFAULT_TOKEN = "OK"
-local DEFAULT_DURATION = 0.3
-local SPAM_INTERVAL = 0.0001
+local DEFAULT_DURATION = 0.5
+local SPAM_INTERVAL = 0
 
 local state = {
     autoParry = true,
