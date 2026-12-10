@@ -5,7 +5,7 @@ end
 local env = (getgenv and getgenv()) or _G
 
 do
-    local prev = rawget(env, "ᵏᵃⁱᵐᵒᵒᵏ ᵉˣᵉ")
+    local prev = rawget(env, "AutoParryHub")
     if type(prev) == "table" and type(prev.Destroy) == "function" then
         pcall(prev.Destroy)
     end
@@ -23,8 +23,8 @@ local playerGui = localPlayer:WaitForChild("PlayerGui")
 
 local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
-local SPAM_INTERVAL = 0
-local PARRY_COOLDOWN = 0.04
+local SPAM_INTERVAL = 0.008
+local PARRY_COOLDOWN = 0.035
 local SPAM_WINDOW = 0.15
 local SPAM_ENEMY_PROXIMITY = 25
 
@@ -1285,7 +1285,7 @@ topBar.Parent = mainFrame
 Instance.new("UICorner", topBar).CornerRadius = UDim.new(0, 14)
 
 local mainTitle = Instance.new("TextLabel")
-mainTitle.Size = UDim2.new(1, -66, 1, 0)
+mainTitle.Size = UDim2.new(1, -24, 1, 0)
 mainTitle.Position = UDim2.fromOffset(12, 0)
 mainTitle.BackgroundTransparency = 1
 mainTitle.Text = "PARRY CONTROL HUB"
@@ -1296,25 +1296,7 @@ mainTitle.TextXAlignment = Enum.TextXAlignment.Left
 mainTitle.ZIndex = 4
 mainTitle.Parent = topBar
 
-local hideBtn = Instance.new("TextButton")
-hideBtn.Name = "HideHubBtn"
-hideBtn.Size = UDim2.fromOffset(44, 24)
-hideBtn.Position = UDim2.new(1, -52, 0.5, -12)
-hideBtn.BackgroundColor3 = Color3.fromRGB(190, 52, 68)
-hideBtn.BorderSizePixel = 0
-hideBtn.Text = "Hide"
-hideBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-hideBtn.Font = Enum.Font.GothamBold
-hideBtn.TextSize = 11
-hideBtn.ZIndex = 5
-hideBtn.Parent = topBar
-Instance.new("UICorner", hideBtn).CornerRadius = UDim.new(0, 6)
-
-hideBtn.MouseButton1Click:Connect(function()
-    setHubVisible(false)
-end)
-
-makeFrameDraggable(topBar, mainFrame, { hideBtn })
+makeFrameDraggable(topBar, mainFrame)
 
 local function makeMainButton(yPos)
     local btn = Instance.new("TextButton")
