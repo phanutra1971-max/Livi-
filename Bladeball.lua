@@ -22,10 +22,10 @@ local playerGui = localPlayer:WaitForChild("PlayerGui")
 
 local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
-local PARRY_COOLDOWN = 0.045
-local CLASH_SPAM_INTERVAL = 0.012
-local CLASH_WINDOW = 0.15
-local CLASH_ENEMY_DIST = 22
+local PARRY_COOLDOWN = 0.035
+local CLASH_SPAM_INTERVAL = 0.01
+local CLASH_WINDOW = 0.16
+local CLASH_ENEMY_DIST = 26
 
 local state = {
     enabled = true,
@@ -38,7 +38,7 @@ local state = {
     lastBallPart = nil,
     lastApproachSpeed = 0,
     lastSpeed = 0,
-    lastStatus = "Match Ready",
+    lastStatus = "Init...",
     cachedRefs = nil,
     lastRefCheck = 0,
 }
@@ -209,7 +209,7 @@ local function resolveRefs(force)
     if not force and state.cachedRefs then
         local c = state.cachedRefs
         if c.u5Tbl and c.pryMod and c.pryMod.Parent ~= nil then
-            if (now - state.lastRefCheck) > 2.5 then
+            if (now - state.lastRefCheck) > 2.0 then
                 state.lastRefCheck = now
                 local _, seqIdx = readBox(c.boxSeq)
                 local k1Buf = readBox(c.boxK1)
@@ -381,7 +381,7 @@ end
 local function fireParry(tag)
     local refs = resolveRefs(false) or resolveRefs(true)
     if not refs then
-        state.lastStatus = "Waiting Remote"
+        state.lastStatus = "ERR: No PRY"
         return false
     end
 
@@ -406,7 +406,7 @@ local function fireParry(tag)
     then
         refs = resolveRefs(true)
         if not refs then
-            state.lastStatus = "Sync Failed"
+            state.lastStatus = "ERR: Bad PRY"
             return false
         end
         _, seqIdx = readBox(refs.boxSeq)
@@ -442,6 +442,7 @@ local function fireParry(tag)
         key32 = xorPure(k1Buf, k2Buf)
     end
     if not isBuffer(key32) then
+        state.lastStatus = "ERR: Key"
         return false
     end
 
@@ -451,26 +452,31 @@ local function fireParry(tag)
 
     local okSer, ser = pcall(refs.serializeArgs, table.unpack(payloadArgs, 1, payloadN))
     if not okSer or type(ser) ~= "string" then
+        state.lastStatus = "ERR: Ser"
         return false
     end
 
     local okMsg, msg = pcall(refs.fmtMsg, nextSeq, ts, DEFAULT_TOKEN, ser)
     if not okMsg or type(msg) ~= "string" then
+        state.lastStatus = "ERR: Msg"
         return false
     end
 
     local okMac, digest = pcall(refs.blake2sMac, key32, msg)
     if not okMac or not isBuffer(digest) then
+        state.lastStatus = "ERR: Mac"
         return false
     end
 
     local okB32, mac = pcall(refs.toBase32, digest)
     if not okB32 or type(mac) ~= "string" then
+        state.lastStatus = "ERR: B32"
         return false
     end
 
     local okRand, r32 = pcall(refs.randBuf, 32)
     if not okRand or not isBuffer(r32) then
+        state.lastStatus = "ERR: Rand"
         return false
     end
 
@@ -479,6 +485,7 @@ local function fireParry(tag)
         newK1 = xorPure(key32, r32)
     end
     if not isBuffer(newK1) then
+        state.lastStatus = "ERR: NewK1"
         return false
     end
 
@@ -527,29 +534,27 @@ local function fireParry(tag)
         rawset(refs.boxK2, k2Idx or 4, r32)
         state.lastParryClock = os.clock()
         state.parryCount += 1
+        recordParry()
         state.lastStatus = string.format("%s #%d", tag, nextSeq)
         syncBir(refs)
         return true
     end
 
+    state.lastStatus = "ERR: Fire"
     return false
 end
 
-local function getActiveMatchCharacter()
-    local alive = Workspace:FindFirstChild("Alive")
+local function getMyHRP()
     local char = localPlayer.Character
     if not char then
-        return nil, nil
-    end
-    if alive and not alive:FindFirstChild(localPlayer.Name) then
-        return nil, nil
+        return nil
     end
     local hrp = char:FindFirstChild("HumanoidRootPart")
     local hum = char:FindFirstChildOfClass("Humanoid")
-    if hrp and hrp:IsA("BasePart") and hum and hum.Health > 0 then
-        return char, hrp
+    if hrp and hrp:IsA("BasePart") and (not hum or hum.Health > 0) then
+        return hrp
     end
-    return nil, nil
+    return nil
 end
 
 local function extractPart(inst)
@@ -578,7 +583,6 @@ local function getMatchBall(myPos)
                 realAttr = part:GetAttribute("realBall")
             end
             local dist = (part.Position - myPos).Magnitude
-            -- Prioritize realBall and closer ball in match
             local score = dist - (realAttr == true and 1000 or 0)
             if score < bestScore then
                 bestScore = score
@@ -636,34 +640,26 @@ local function getClosestAliveEnemyDist(myPos)
     return minDist
 end
 
--- Predictive Time-To-Impact + Ping + Drop compensation
 local function shouldParryNow(dist, approachSpeed, accel, ping, isHighDrop, dropSpeed)
     local clampedPing = math.clamp(ping, 0.005, 0.25)
-    local effSpeed = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.92) or approachSpeed)
-    if effSpeed <= 1.5 and not isHighDrop then
-        return false, 0
+    local effSpeed = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.94) or approachSpeed)
+    if effSpeed <= 0.6 and not isHighDrop then
+        return false
     end
 
-    -- Estimated time (seconds) until ball reaches player
     local safeSpeed = math.max(effSpeed, 4)
     local tti = dist / safeSpeed
-
-    -- Lead time accounts for network ping + frame/server processing margin
-    local leadTime = clampedPing + 0.045 + math.clamp(math.max(0, accel) * 0.0004, 0, 0.03)
+    local leadTime = clampedPing + 0.055 + math.clamp(math.max(0, accel) * 0.0005, 0, 0.035)
     if isHighDrop then
-        leadTime += 0.025
+        leadTime += 0.03
     end
 
-    -- Also keep a minimum safe distance cap so early triggers don't waste parry
-    local maxTriggerDist = math.clamp(12 + (effSpeed * 0.28) + (clampedPing * effSpeed * 1.1) + (isHighDrop and 6 or 0), 12, 95)
+    local maxTriggerDist = math.clamp(14 + (effSpeed * 0.30) + (clampedPing * effSpeed * 1.15) + (isHighDrop and 7 or 0), 14, 105)
 
-    local triggered = (tti <= leadTime and dist <= maxTriggerDist)
-        or (isHighDrop and dist <= math.min(maxTriggerDist, 26) and tti <= (leadTime + 0.03))
-
-    return triggered, maxTriggerDist
+    return (tti <= leadTime and dist <= maxTriggerDist)
+        or (isHighDrop and dist <= math.min(maxTriggerDist, 30) and tti <= (leadTime + 0.035))
 end
 
--- Minimal Clean Match Parry UI
 for _, name in ipairs({ "RealMatchParryGui", "AutoParryHubGui", "SpamSeparateGui", "TiSeparateGui" }) do
     local old = playerGui:FindFirstChild(name)
     if old then
@@ -678,7 +674,7 @@ gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 gui.Parent = playerGui
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(186, 74)
+frame.Size = UDim2.fromOffset(204, 78)
 frame.Position = UDim2.new(0.02, 0, 0.14, 0)
 frame.BackgroundColor3 = Color3.fromRGB(16, 20, 30)
 frame.BorderSizePixel = 0
@@ -701,17 +697,16 @@ toggleBtn.Parent = frame
 Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 8)
 
 local infoLabel = Instance.new("TextLabel")
-infoLabel.Size = UDim2.new(1, -16, 0, 20)
+infoLabel.Size = UDim2.new(1, -16, 0, 24)
 infoLabel.Position = UDim2.fromOffset(8, 48)
 infoLabel.BackgroundTransparency = 1
-infoLabel.TextColor3 = Color3.fromRGB(185, 200, 225)
+infoLabel.TextColor3 = Color3.fromRGB(190, 205, 230)
 infoLabel.Font = Enum.Font.GothamMedium
-infoLabel.TextSize = 11
+infoLabel.TextSize = 10
 infoLabel.TextXAlignment = Enum.TextXAlignment.Left
 infoLabel.TextTruncate = Enum.TextTruncate.AtEnd
 infoLabel.Parent = frame
 
--- Drag support
 do
     local dragging = false
     local dragInput = nil
@@ -758,7 +753,7 @@ local function refreshUi()
         toggleBtn.Text = "MATCH PARRY: OFF"
         toggleBtn.BackgroundColor3 = Color3.fromRGB(190, 48, 64)
     end
-    infoLabel.Text = string.format("Parries:%d | %s", state.parryCount, state.lastStatus)
+    infoLabel.Text = string.format("P:%d | %s", state.parryCount, state.lastStatus)
 end
 
 toggleBtn.MouseButton1Click:Connect(function()
@@ -768,6 +763,7 @@ toggleBtn.MouseButton1Click:Connect(function()
 end)
 
 local clashAcc = 0
+local lastUiSync = 0
 
 local hbConn = RunService.Heartbeat:Connect(function(dt)
     if state.destroyed or not state.enabled then
@@ -775,7 +771,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         return
     end
 
-    local _, hrp = getActiveMatchCharacter()
+    local hrp = getMyHRP()
     if not hrp then
         clashAcc = 0
         state.parriedThisSwing = false
@@ -783,6 +779,11 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.lastBallPart = nil
         state.lastApproachSpeed = 0
         state.lastSpeed = 0
+        if (os.clock() - lastUiSync) > 0.2 then
+            lastUiSync = os.clock()
+            state.lastStatus = "No Char/HRP"
+            refreshUi()
+        end
         return
     end
 
@@ -795,21 +796,15 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.lastBallPart = nil
         state.lastApproachSpeed = 0
         state.lastSpeed = 0
+        if (os.clock() - lastUiSync) > 0.2 then
+            lastUiSync = os.clock()
+            state.lastStatus = "No Ball in Balls"
+            refreshUi()
+        end
         return
     end
 
     local targetName = getBallTarget(ballInst, ballPart)
-    if targetName ~= nil and targetName ~= localPlayer.Name then
-        clashAcc = 0
-        state.parriedThisSwing = false
-        state.lastTargetName = targetName
-        state.lastBallPart = ballPart
-        state.lastApproachSpeed = 0
-        state.lastSpeed = ballPart.AssemblyLinearVelocity.Magnitude
-        return
-    end
-
-    -- Reset per-swing lock when ball changes, target switches to us, or ball speeds up sharply toward us
     local ballPos = ballPart.Position
     local vel = ballPart.AssemblyLinearVelocity
     local speed = vel.Magnitude
@@ -824,24 +819,16 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.lastSpeed = speed
     end
 
-    -- Fallback vector check when target attribute isn't explicitly set
-    if targetName == nil and speed > 3 and dist > 0.01 then
-        local dot = vel.Unit:Dot(toMe.Unit)
-        if dot < 0.25 then
-            return
-        end
-    end
-
     local approachSpeed = 0
     if dist > 0.001 and speed > 0.1 then
         approachSpeed = math.max(0, vel:Dot(toMe.Unit))
     end
 
     local dropSpeed = math.max(0, -vel.Y)
-    local isHighDrop = (ballPos.Y > myPos.Y + 6) and (vel.Y < -4) and (dist < 60)
-    local effApproach = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.92) or approachSpeed)
+    local isHighDrop = (ballPos.Y > myPos.Y + 5) and (vel.Y < -3) and (dist < 65)
+    local effApproach = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.94) or approachSpeed)
 
-    if state.parriedThisSwing and dist < 38 and (effApproach > state.lastApproachSpeed * 1.3 + 10 or speed > state.lastSpeed * 1.35 + 12) then
+    if state.parriedThisSwing and dist < 42 and (effApproach > state.lastApproachSpeed * 1.25 + 8 or speed > state.lastSpeed * 1.3 + 10) then
         state.parriedThisSwing = false
     end
 
@@ -852,13 +839,29 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
     state.lastApproachSpeed = effApproach
     state.lastSpeed = speed
 
+    -- Only skip if target is explicitly set to someone else AND ball is not moving strongly toward us
+    if targetName ~= nil and targetName ~= "" and targetName ~= localPlayer.Name and effApproach < 25 then
+        if (os.clock() - lastUiSync) > 0.25 then
+            lastUiSync = os.clock()
+            state.lastStatus = string.format("Tgt:%s D:%.0f", targetName, dist)
+            refreshUi()
+        end
+        return
+    end
+
+    if (os.clock() - lastUiSync) > 0.2 then
+        lastUiSync = os.clock()
+        state.lastStatus = string.format("D:%.0f V:%.0f T:%s", dist, effApproach, tostring(targetName or "Nil"))
+        refreshUi()
+    end
+
     local ping = 0.05
     pcall(function()
         ping = localPlayer:GetNetworkPing()
     end)
 
     local enemyDist = getClosestAliveEnemyDist(myPos)
-    local inCloseClash = (enemyDist <= CLASH_ENEMY_DIST) and hasRapidParries() and (dist <= 28)
+    local inCloseClash = (enemyDist <= CLASH_ENEMY_DIST) and hasRapidParries() and (dist <= 30)
 
     if inCloseClash then
         clashAcc += dt
@@ -880,8 +883,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
     end
 
     if not state.parriedThisSwing then
-        local go, _ = shouldParryNow(dist, effApproach, accel, ping, isHighDrop, dropSpeed)
-        if go and (os.clock() - state.lastParryClock) >= PARRY_COOLDOWN then
+        if shouldParryNow(dist, effApproach, accel, ping, isHighDrop, dropSpeed) and (os.clock() - state.lastParryClock) >= PARRY_COOLDOWN then
             if pcall(fireParry, isHighDrop and "DROP" or "PARRY") then
                 state.parriedThisSwing = true
                 refreshUi()
