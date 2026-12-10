@@ -23,10 +23,10 @@ local playerGui = localPlayer:WaitForChild("PlayerGui")
 
 local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
-local SPAM_INTERVAL = 0.008
-local PARRY_COOLDOWN = 0.035
+local SPAM_INTERVAL = 0
+local PARRY_COOLDOWN = 0.04
 local SPAM_WINDOW = 0.15
-local SPAM_ENEMY_PROXIMITY = 25
+local SPAM_ENEMY_PROXIMITY = 30
 
 local AIM_MODES = { "Camera", "Straight", "Up", "Back", "Left", "Right", "Random" }
 
