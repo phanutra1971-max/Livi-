@@ -657,9 +657,12 @@ end
 
 local function getRealBall(myPos)
     local ballsFolder = Workspace:FindFirstChild("Balls")
+    local trainingBallsFolder = Workspace:FindFirstChild("TrainingBalls")
+
     local bestFolderInst, bestFolderPart = nil, nil
     local bestFolderScore = math.huge
 
+    -- 1) Priority: Workspace.Balls (match balls)
     if ballsFolder then
         for _, inst in ipairs(ballsFolder:GetChildren()) do
             local part = extractBallPart(inst)
@@ -683,6 +686,35 @@ local function getRealBall(myPos)
         return bestFolderInst, bestFolderPart
     end
 
+    -- 2) Priority: Workspace.TrainingBalls (random names on every ball/spawn)
+    if trainingBallsFolder then
+        local bestTrainInst, bestTrainPart = nil, nil
+        local bestTrainScore = math.huge
+
+        for _, desc in ipairs(trainingBallsFolder:GetDescendants()) do
+            if desc:IsA("BasePart") and not desc.Anchored and not isPartInsideCharacter(desc) and desc.Size.Magnitude < 26 then
+                local dist = myPos and (desc.Position - myPos).Magnitude or 0
+                if dist < 200 then
+                    local velMag = desc.AssemblyLinearVelocity.Magnitude
+                    local parentModel = desc:FindFirstAncestorOfClass("Model")
+                    local targetInst = (parentModel and parentModel ~= trainingBallsFolder) and parentModel or desc
+                    -- Prefer moving or recently active training balls closest to player
+                    local score = dist - (velMag > 1.5 and 180 or 0)
+                    if score < bestTrainScore then
+                        bestTrainScore = score
+                        bestTrainInst = targetInst
+                        bestTrainPart = desc
+                    end
+                end
+            end
+        end
+
+        if bestTrainPart then
+            return bestTrainInst, bestTrainPart
+        end
+    end
+
+    -- 3) Fallback scan in Workspace if neither folder has active ball
     local bestInst, bestPart = nil, nil
     local bestScore = math.huge
 
