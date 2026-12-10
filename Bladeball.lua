@@ -31,13 +31,11 @@ local state = {
     parryCount = 0,
     spamCount = 0,
     lastParryClock = 0,
+    lastBallId = nil,
     parriedThisTurn = false,
     lastApproachSpeed = 0,
     lastStatus = "Ready",
     cachedRefs = nil,
-    ignoredNames = {}, -- [playerName] = true
-    dropdownOpen = false,
-    forcedTargetName = nil, -- picked by Random button
 }
 
 local function typeSafe(v)
@@ -273,73 +271,7 @@ local function usesBall2()
     return res == true
 end
 
--- Server Player List & Ignore/Random Helpers
-local function getServerPlayersList()
-    local list = {}
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= localPlayer then
-            table.insert(list, plr.Name)
-        end
-    end
-    table.sort(list)
-    return list
-end
-
-local function getEligiblePlayers()
-    local eligible = {}
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= localPlayer and not state.ignoredNames[plr.Name] then
-            table.insert(eligible, plr)
-        end
-    end
-    return eligible
-end
-
-local function pickRandomEligibleTarget()
-    local eligible = getEligiblePlayers()
-    if #eligible == 0 then
-        state.forcedTargetName = nil
-        return nil
-    end
-    local chosen = eligible[math.random(1, #eligible)]
-    state.forcedTargetName = chosen.Name
-    return chosen
-end
-
-local function getAimCFrame(camera, fallbackCF)
-    if state.forcedTargetName and state.ignoredNames[state.forcedTargetName] then
-        state.forcedTargetName = nil
-    end
-
-    local targetPlr = nil
-    if state.forcedTargetName then
-        targetPlr = Players:FindFirstChild(state.forcedTargetName)
-    end
-
-    if targetPlr and targetPlr.Character then
-        local hrp = targetPlr.Character:FindFirstChild("HumanoidRootPart")
-        if hrp and hrp:IsA("BasePart") then
-            return CFrame.lookAt(fallbackCF.Position, hrp.Position)
-        end
-    end
-
-    return fallbackCF
-end
-
 local function getMouseVec(camera)
-    if state.forcedTargetName and not state.ignoredNames[state.forcedTargetName] and camera then
-        local targetPlr = Players:FindFirstChild(state.forcedTargetName)
-        local hrp = targetPlr and targetPlr.Character and targetPlr.Character:FindFirstChild("HumanoidRootPart")
-        if hrp and hrp:IsA("BasePart") then
-            local okSp, sp = pcall(function()
-                return camera:WorldToScreenPoint(hrp.Position)
-            end)
-            if okSp and typeSafe(sp) == "Vector3" then
-                return { sp.X, sp.Y }
-            end
-        end
-    end
-
     local ok, loc = pcall(function()
         return UserInputService:GetMouseLocation()
     end)
@@ -360,7 +292,7 @@ local function collectAliveTargets(camera)
         return targets
     end
     for _, child in ipairs(alive:GetChildren()) do
-        if child:IsA("Model") and not state.ignoredNames[child.Name] then
+        if child:IsA("Model") then
             local hrp = child:FindFirstChild("HumanoidRootPart")
             if hrp and hrp:IsA("BasePart") then
                 local okSp, sp = pcall(function()
@@ -435,8 +367,7 @@ local function fireParryOnce(modeLabel)
     end
 
     local camera = Workspace.CurrentCamera
-    local rawCamCF = camera and camera.CFrame or CFrame.identity
-    local aimCF = getAimCFrame(camera, rawCamCF)
+    local camCF = camera and camera.CFrame or CFrame.identity
     local mouseVec = getMouseVec(camera)
     local isVR = false
     pcall(function()
@@ -445,15 +376,15 @@ local function fireParryOnce(modeLabel)
 
     local payloadArgs, payloadN
     if usesBall2() then
-        local lookRayCF = aimCF
-        if not state.forcedTargetName and camera then
+        local lookRayCF = camCF
+        if camera then
             local ray = camera:ScreenPointToRay(mouseVec[1], mouseVec[2], 0)
             lookRayCF = CFrame.lookAt(ray.Origin, ray.Origin + ray.Direction)
         end
-        payloadArgs = { aimCF, lookRayCF, isVR }
+        payloadArgs = { camCF, lookRayCF, isVR }
         payloadN = 3
     else
-        payloadArgs = { DEFAULT_DURATION, aimCF, collectAliveTargets(camera), mouseVec, isVR }
+        payloadArgs = { DEFAULT_DURATION, camCF, collectAliveTargets(camera), mouseVec, isVR }
         payloadN = 5
     end
 
@@ -559,7 +490,7 @@ local function fireParryOnce(modeLabel)
     return false
 end
 
--- Ball & Target Tracking
+-- Ball & Target Helpers
 local function getMyHRP()
     local char = localPlayer.Character
     if not char then
@@ -618,30 +549,53 @@ end
 local function getBallTargetName(ballInst, ballPart)
     for _, obj in ipairs({ ballInst, ballPart }) do
         if obj then
-            local target = obj:GetAttribute("target")
-            if target ~= nil then
-                return tostring(target)
+            for _, attrName in ipairs({ "target", "Target", "ballTarget" }) do
+                local attrVal = obj:GetAttribute(attrName)
+                if attrVal ~= nil and tostring(attrVal) ~= "" then
+                    return tostring(attrVal)
+                end
             end
-            local targetVal = obj:FindFirstChild("Target") or obj:FindFirstChild("target")
-            if targetVal and targetVal:IsA("StringValue") then
-                return targetVal.Value
-            end
-            if targetVal and targetVal:IsA("ObjectValue") and targetVal.Value then
-                return targetVal.Value.Name
+            for _, childName in ipairs({ "Target", "target", "BallTarget" }) do
+                local valObj = obj:FindFirstChild(childName)
+                if valObj then
+                    if valObj:IsA("StringValue") and valObj.Value ~= "" then
+                        return valObj.Value
+                    elseif valObj:IsA("ObjectValue") and valObj.Value then
+                        return valObj.Value.Name
+                    end
+                end
             end
         end
     end
     return nil
 end
 
-local function getNearestNonIgnoredEnemyDistance(myPos)
+local function isTargetingMe(ballInst, ballPart, ballPos, vel, myPos)
+    local targetName = getBallTargetName(ballInst, ballPart)
+    if targetName ~= nil then
+        return targetName == localPlayer.Name
+    end
+
+    -- Fallback: check if ball velocity is aimed toward player
+    local speed = vel.Magnitude
+    if speed > 4 then
+        local toMe = myPos - ballPos
+        if toMe.Magnitude > 0.01 then
+            local dot = vel.Unit:Dot(toMe.Unit)
+            return dot >= 0.45
+        end
+    end
+    return true
+end
+
+local function getNearestEnemyDistance(myPos)
     local alive = Workspace:FindFirstChild("Alive")
     if not alive then
         return math.huge
     end
     local minDist = math.huge
     for _, model in ipairs(alive:GetChildren()) do
-        if model:IsA("Model") and model.Name ~= localPlayer.Name and not state.ignoredNames[model.Name] then
+        if model:IsA("Model") and model.Name ~= localPlayer.Name then
             local hrp = model:FindFirstChild("HumanoidRootPart")
             local hum = model:FindFirstChildOfClass("Humanoid")
             if hrp and hrp:IsA("BasePart") and (not hum or hum.Health > 0) then
@@ -655,15 +609,16 @@ local function getNearestNonIgnoredEnemyDistance(myPos)
     return minDist
 end
 
+-- Dynamic Parry Radius (wider when fast, tighter when slow)
 local function computeDynamicParryRadius(approachSpeed, accel, ping)
-    local speedFactor = approachSpeed * 0.20
-    local accelLead = math.max(0, accel) * 0.04
+    local speedFactor = approachSpeed * 0.21
+    local accelLead = math.max(0, accel) * 0.045
     local pingLead = approachSpeed * math.clamp(ping, 0.01, 0.35) * 1.15
-    local radius = 9.5 + speedFactor + accelLead + pingLead
-    return math.clamp(radius, 9.5, 95)
+    local radius = 10.0 + speedFactor + accelLead + pingLead
+    return math.clamp(radius, 10.0, 95)
 end
 
--- Build UI with Single-Line Arrow Dropdown & Random Button
+-- Build Clean Toggle UI
 local oldGui = playerGui:FindFirstChild("AutoParryHubGui")
 if oldGui then
     oldGui:Destroy()
@@ -677,8 +632,8 @@ screenGui.Parent = playerGui
 
 local frame = Instance.new("Frame")
 frame.Name = "MainFrame"
-frame.Size = UDim2.fromOffset(252, 236)
-frame.Position = UDim2.new(0.5, -126, 0.12, 0)
+frame.Size = UDim2.fromOffset(240, 146)
+frame.Position = UDim2.new(0.5, -120, 0.14, 0)
 frame.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
 frame.BorderSizePixel = 0
 frame.Active = true
@@ -695,10 +650,10 @@ frameStroke.Thickness = 1
 frameStroke.Parent = frame
 
 local title = Instance.new("TextLabel")
-title.Size = UDim2.new(1, -20, 0, 22)
+title.Size = UDim2.new(1, -20, 0, 24)
 title.Position = UDim2.fromOffset(10, 6)
 title.BackgroundTransparency = 1
-title.Text = "SMART AUTO PARRY + SPAM"
+title.Text = "AUTO PARRY + SPAM"
 title.TextColor3 = Color3.fromRGB(235, 240, 250)
 title.Font = Enum.Font.GothamBold
 title.TextSize = 13
@@ -707,85 +662,26 @@ title.Parent = frame
 
 local function makeToggleBtn(yPos)
     local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(1, -20, 0, 32)
+    btn.Size = UDim2.new(1, -20, 0, 36)
     btn.Position = UDim2.fromOffset(10, yPos)
     btn.BorderSizePixel = 0
     btn.TextColor3 = Color3.fromRGB(255, 255, 255)
     btn.Font = Enum.Font.GothamBold
-    btn.TextSize = 12
+    btn.TextSize = 13
     btn.Parent = frame
 
     local c = Instance.new("UICorner")
-    c.CornerRadius = UDim.new(0, 7)
+    c.CornerRadius = UDim.new(0, 8)
     c.Parent = btn
     return btn
 end
 
-local btnAutoParry = makeToggleBtn(32)
-local btnAutoSpam = makeToggleBtn(68)
-
--- Single-line dropdown bar with arrow (^ / v)
-local dropdownBar = Instance.new("TextButton")
-dropdownBar.Name = "IgnoreDropdownBar"
-dropdownBar.Size = UDim2.new(1, -20, 0, 30)
-dropdownBar.Position = UDim2.fromOffset(10, 106)
-dropdownBar.BackgroundColor3 = Color3.fromRGB(32, 36, 46)
-dropdownBar.BorderSizePixel = 0
-dropdownBar.Text = ""
-dropdownBar.Parent = frame
-
-local ddCorner = Instance.new("UICorner")
-ddCorner.CornerRadius = UDim.new(0, 7)
-ddCorner.Parent = dropdownBar
-
-local ddStroke = Instance.new("UIStroke")
-ddStroke.Color = Color3.fromRGB(70, 78, 98)
-ddStroke.Thickness = 1
-ddStroke.Parent = dropdownBar
-
-local ddLabel = Instance.new("TextLabel")
-ddLabel.Size = UDim2.new(1, -30, 1, 0)
-ddLabel.Position = UDim2.fromOffset(8, 0)
-ddLabel.BackgroundTransparency = 1
-ddLabel.Text = "Ignore Players: None"
-ddLabel.TextColor3 = Color3.fromRGB(220, 226, 238)
-ddLabel.Font = Enum.Font.GothamSemibold
-ddLabel.TextSize = 11
-ddLabel.TextXAlignment = Enum.TextXAlignment.Left
-ddLabel.TextTruncate = Enum.TextTruncate.AtEnd
-ddLabel.Parent = dropdownBar
-
-local ddArrow = Instance.new("TextLabel")
-ddArrow.Size = UDim2.fromOffset(22, 30)
-ddArrow.Position = UDim2.new(1, -24, 0, 0)
-ddArrow.BackgroundTransparency = 1
-ddArrow.Text = "⌄"
-ddArrow.TextColor3 = Color3.fromRGB(160, 195, 255)
-ddArrow.Font = Enum.Font.GothamBold
-ddArrow.TextSize = 14
-ddArrow.Parent = dropdownBar
-
--- Random Target button (picks randomly from non-ignored players)
-local btnRandom = Instance.new("TextButton")
-btnRandom.Name = "RandomTargetBtn"
-btnRandom.Size = UDim2.new(1, -20, 0, 32)
-btnRandom.Position = UDim2.fromOffset(10, 142)
-btnRandom.BackgroundColor3 = Color3.fromRGB(58, 92, 168)
-btnRandom.BorderSizePixel = 0
-btnRandom.Text = "Random Target: Auto"
-btnRandom.TextColor3 = Color3.fromRGB(255, 255, 255)
-btnRandom.Font = Enum.Font.GothamBold
-btnRandom.TextSize = 12
-btnRandom.TextTruncate = Enum.TextTruncate.AtEnd
-btnRandom.Parent = frame
-
-local rndCorner = Instance.new("UICorner")
-rndCorner.CornerRadius = UDim.new(0, 7)
-rndCorner.Parent = btnRandom
+local btnAutoParry = makeToggleBtn(34)
+local btnAutoSpam = makeToggleBtn(76)
 
 local statusLabel = Instance.new("TextLabel")
-statusLabel.Size = UDim2.new(1, -20, 0, 22)
-statusLabel.Position = UDim2.fromOffset(10, 180)
+statusLabel.Size = UDim2.new(1, -20, 0, 24)
+statusLabel.Position = UDim2.fromOffset(10, 116)
 statusLabel.BackgroundTransparency = 1
 statusLabel.TextColor3 = Color3.fromRGB(175, 185, 200)
 statusLabel.Font = Enum.Font.Gotham
@@ -793,66 +689,6 @@ statusLabel.TextSize = 11
 statusLabel.TextXAlignment = Enum.TextXAlignment.Left
 statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
 statusLabel.Parent = frame
-
-local clearHint = Instance.new("TextLabel")
-clearHint.Size = UDim2.new(1, -20, 0, 18)
-clearHint.Position = UDim2.fromOffset(10, 204)
-clearHint.BackgroundTransparency = 1
-clearHint.Text = "Tip: Right-click Random to clear pick"
-clearHint.TextColor3 = Color3.fromRGB(120, 132, 150)
-clearHint.Font = Enum.Font.Gotham
-clearHint.TextSize = 10
-clearHint.TextXAlignment = Enum.TextXAlignment.Left
-clearHint.Parent = frame
-
--- Expandable Player List Drawer (opens below dropdown bar)
-local listPanel = Instance.new("Frame")
-listPanel.Name = "IgnoreListPanel"
-listPanel.Size = UDim2.fromOffset(232, 148)
-listPanel.Position = UDim2.fromOffset(10, 139)
-listPanel.BackgroundColor3 = Color3.fromRGB(16, 18, 23)
-listPanel.BorderSizePixel = 0
-listPanel.Visible = false
-listPanel.ZIndex = 10
-listPanel.Parent = frame
-
-local lpCorner = Instance.new("UICorner")
-lpCorner.CornerRadius = UDim.new(0, 8)
-lpCorner.Parent = listPanel
-
-local lpStroke = Instance.new("UIStroke")
-lpStroke.Color = Color3.fromRGB(70, 78, 98)
-lpStroke.Thickness = 1
-lpStroke.Parent = listPanel
-
-local scrollList = Instance.new("ScrollingFrame")
-scrollList.Size = UDim2.new(1, -8, 1, -8)
-scrollList.Position = UDim2.fromOffset(4, 4)
-scrollList.BackgroundTransparency = 1
-scrollList.ScrollBarThickness = 4
-scrollList.CanvasSize = UDim2.fromOffset(0, 0)
-scrollList.ZIndex = 11
-scrollList.Parent = listPanel
-
-local listLayout = Instance.new("UIListLayout")
-listLayout.Padding = UDim.new(0, 4)
-listLayout.SortOrder = Enum.SortOrder.LayoutOrder
-listLayout.Parent = scrollList
-
-local function getIgnoredCount()
-    local c = 0
-    for name, flag in pairs(state.ignoredNames) do
-        if flag then
-            local plr = Players:FindFirstChild(name)
-            if plr and plr ~= localPlayer then
-                c += 1
-            else
-                state.ignoredNames[name] = nil
-            end
-        end
-    end
-    return c
-end
 
 local function refreshUi()
     if state.autoParry then
@@ -871,100 +707,8 @@ local function refreshUi()
         btnAutoSpam.BackgroundColor3 = Color3.fromRGB(165, 45, 55)
     end
 
-    local ignCount = getIgnoredCount()
-    if ignCount == 0 then
-        ddLabel.Text = "Ignore Players: None"
-    else
-        local sample = {}
-        for name, flag in pairs(state.ignoredNames) do
-            if flag then
-                table.insert(sample, name)
-            end
-        end
-        table.sort(sample)
-        ddLabel.Text = string.format("Ignore (%d): %s", ignCount, table.concat(sample, ", "))
-    end
-
-    -- Arrow indicates open/close state (^ when open, v when closed)
-    ddArrow.Text = state.dropdownOpen and "^" or "⌄"
-    listPanel.Visible = state.dropdownOpen
-
-    if state.forcedTargetName and not state.ignoredNames[state.forcedTargetName] then
-        btnRandom.Text = "Random: " .. state.forcedTargetName
-    else
-        btnRandom.Text = "Random Target (Pool)"
-    end
-
     statusLabel.Text = string.format("P:%d | S:%d | %s", state.parryCount, state.spamCount, state.lastStatus)
 end
-
-local function rebuildPlayerDropdown()
-    for _, child in ipairs(scrollList:GetChildren()) do
-        if child:IsA("TextButton") then
-            child:Destroy()
-        end
-    end
-
-    local names = getServerPlayersList()
-    for idx, plrName in ipairs(names) do
-        local isIgnored = state.ignoredNames[plrName] == true
-        local row = Instance.new("TextButton")
-        row.Name = "Plr_" .. plrName
-        row.LayoutOrder = idx
-        row.Size = UDim2.new(1, -4, 0, 26)
-        row.BackgroundColor3 = isIgnored and Color3.fromRGB(125, 38, 46) or Color3.fromRGB(30, 34, 44)
-        row.BorderSizePixel = 0
-        row.Text = (isIgnored and "[X] Ignore  " or "[  ] Allow   ") .. plrName
-        row.TextColor3 = isIgnored and Color3.fromRGB(255, 210, 215) or Color3.fromRGB(225, 232, 245)
-        row.Font = Enum.Font.GothamSemibold
-        row.TextSize = 11
-        row.TextXAlignment = Enum.TextXAlignment.Left
-        row.ZIndex = 12
-        row.Parent = scrollList
-
-        local rCorner = Instance.new("UICorner")
-        rCorner.CornerRadius = UDim.new(0, 5)
-        rCorner.Parent = row
-
-        row.MouseButton1Click:Connect(function()
-            state.ignoredNames[plrName] = not state.ignoredNames[plrName]
-            if not state.ignoredNames[plrName] then
-                state.ignoredNames[plrName] = nil
-            elseif state.forcedTargetName == plrName then
-                state.forcedTargetName = nil
-            end
-            rebuildPlayerDropdown()
-            refreshUi()
-        end)
-    end
-
-    local totalH = (#names * 30) + 4
-    scrollList.CanvasSize = UDim2.fromOffset(0, math.max(totalH, 20))
-end
-
-dropdownBar.MouseButton1Click:Connect(function()
-    state.dropdownOpen = not state.dropdownOpen
-    if state.dropdownOpen then
-        rebuildPlayerDropdown()
-    end
-    refreshUi()
-end)
-
-btnRandom.MouseButton1Click:Connect(function()
-    local picked = pickRandomEligibleTarget()
-    if picked then
-        state.lastStatus = "Random -> " .. picked.Name
-    else
-        state.lastStatus = "No eligible player"
-    end
-    refreshUi()
-end)
-
-btnRandom.MouseButton2Click:Connect(function()
-    state.forcedTargetName = nil
-    state.lastStatus = "Random cleared"
-    refreshUi()
-end)
 
 btnAutoParry.MouseButton1Click:Connect(function()
     state.autoParry = not state.autoParry
@@ -978,25 +722,7 @@ btnAutoSpam.MouseButton1Click:Connect(function()
     refreshUi()
 end)
 
-local playerConn1 = Players.PlayerAdded:Connect(function()
-    if state.dropdownOpen then
-        rebuildPlayerDropdown()
-    end
-    refreshUi()
-end)
-
-local playerConn2 = Players.PlayerRemoving:Connect(function(plr)
-    state.ignoredNames[plr.Name] = nil
-    if state.forcedTargetName == plr.Name then
-        state.forcedTargetName = nil
-    end
-    if state.dropdownOpen then
-        rebuildPlayerDropdown()
-    end
-    refreshUi()
-end)
-
--- Main Detection & Execution Loop
+-- Main Loop
 local spamAcc = 0
 local wasTargeted = false
 
@@ -1027,17 +753,14 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         return
     end
 
-    local currentTarget = getBallTargetName(ballInst, ballPart)
-    -- Skip firing parry when ball is aimed at a player marked as Ignored
-    if currentTarget and state.ignoredNames[currentTarget] then
-        spamAcc = 0
-        wasTargeted = false
-        state.parriedThisTurn = false
-        state.lastApproachSpeed = 0
-        return
-    end
+    local myPos = myHrp.Position
+    local ballPos = ballPart.Position
+    local vel = ballPart.AssemblyLinearVelocity
+    local speed = vel.Magnitude
+    local toMe = myPos - ballPos
+    local dist = toMe.Magnitude
 
-    local targeted = (currentTarget == nil) or (currentTarget == localPlayer.Name)
+    local targeted = isTargetingMe(ballInst, ballPart, ballPos, vel, myPos)
     if not targeted then
         spamAcc = 0
         wasTargeted = false
@@ -1052,13 +775,6 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.lastApproachSpeed = 0
     end
 
-    local myPos = myHrp.Position
-    local ballPos = ballPart.Position
-    local vel = ballPart.AssemblyLinearVelocity
-    local speed = vel.Magnitude
-    local toMe = myPos - ballPos
-    local dist = toMe.Magnitude
-
     local approachSpeed = 0
     if dist > 0.001 and speed > 0.1 then
         approachSpeed = math.max(0, vel:Dot(toMe.Unit))
@@ -1070,7 +786,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
     end
     state.lastApproachSpeed = approachSpeed
 
-    local enemyDist = getNearestNonIgnoredEnemyDistance(myPos)
+    local enemyDist = getNearestEnemyDistance(myPos)
     local ping = 0.05
     pcall(function()
         ping = localPlayer:GetNetworkPing()
@@ -1078,11 +794,11 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
 
     local dynamicRadius = computeDynamicParryRadius(approachSpeed, accel, ping)
 
-    -- 1) Auto Spam Parry (0.01s)
-    local spamBallRange = math.clamp(16 + (speed * 0.06), 16, 28)
-    local spamEnemyRange = math.clamp(20 + (speed * 0.06), 20, 32)
+    -- 1) Auto Spam Parry (0.01s) during close-range duels
+    local spamBallRange = math.clamp(18 + (speed * 0.07), 18, 32)
+    local spamEnemyRange = math.clamp(24 + (speed * 0.07), 24, 38)
     local inSpamClash = state.autoSpam
-        and (dist <= spamBallRange and enemyDist <= spamEnemyRange and speed >= 35)
+        and (dist <= spamBallRange and enemyDist <= spamEnemyRange and speed >= 28)
 
     if inSpamClash then
         spamAcc += dt
@@ -1099,12 +815,18 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         spamAcc = 0
     end
 
-    -- 2) Smart Dynamic Auto Parry
+    -- 2) Smart Auto Parry: combines speed-scaled radius + time-to-impact window
     if state.autoParry and not state.parriedThisTurn and approachSpeed > 1 then
+        local timeToImpact = dist / approachSpeed
+        local targetWindow = math.clamp(0.22 + (ping * 1.1), 0.18, 0.55)
         local predictedDist = math.max(0, dist - (approachSpeed * math.clamp(ping, 0.01, 0.25)))
 
-        if dist <= dynamicRadius or predictedDist <= (dynamicRadius * 0.92) then
-            local cooldownPassed = (os.clock() - state.lastParryClock) >= 0.14
+        local shouldParry = (dist <= dynamicRadius)
+            or (predictedDist <= (dynamicRadius * 0.92))
+            or (timeToImpact <= targetWindow and dist <= (dynamicRadius * 1.15))
+
+        if shouldParry then
+            local cooldownPassed = (os.clock() - state.lastParryClock) >= 0.13
             if cooldownPassed then
                 local fired = pcall(fireParryOnce, string.format("PARRY(R:%.0f)", dynamicRadius))
                 if fired then
@@ -1127,14 +849,6 @@ local function destroyAll()
         hbConn:Disconnect()
         hbConn = nil
     end
-    if playerConn1 then
-        playerConn1:Disconnect()
-        playerConn1 = nil
-    end
-    if playerConn2 then
-        playerConn2:Disconnect()
-        playerConn2 = nil
-    end
     if screenGui then
         screenGui:Destroy()
     end
@@ -1152,19 +866,6 @@ api = {
         state.autoSpam = (v == true)
         refreshUi()
     end,
-    SetIgnored = function(name, ignored)
-        if type(name) == "string" then
-            state.ignoredNames[name] = (ignored == true) or nil
-            if state.forcedTargetName == name and state.ignoredNames[name] then
-                state.forcedTargetName = nil
-            end
-            if state.dropdownOpen then
-                rebuildPlayerDropdown()
-            end
-            refreshUi()
-        end
-    end,
-    PickRandomTarget = pickRandomEligibleTarget,
     Destroy = destroyAll,
 }
 
