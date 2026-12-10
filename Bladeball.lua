@@ -5,7 +5,7 @@ end
 local env = (getgenv and getgenv()) or _G
 
 do
-    local prev = rawget(env, "AutoParryHub")
+    local prev = rawget(env, "ᵏᵃⁱᵐᵒᵒᵏ ᵉˣᵉ")
     if type(prev) == "table" and type(prev.Destroy) == "function" then
         pcall(prev.Destroy)
     end
@@ -23,8 +23,8 @@ local playerGui = localPlayer:WaitForChild("PlayerGui")
 
 local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
-local SPAM_INTERVAL = 0.008
-local PARRY_COOLDOWN = 0.035
+local SPAM_INTERVAL = 0
+local PARRY_COOLDOWN = 0.04
 local SPAM_WINDOW = 0.15
 local SPAM_ENEMY_PROXIMITY = 25
 
