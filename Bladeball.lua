@@ -25,15 +25,15 @@ local BG_TRANSPARENCY = 0.65
 
 local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
-local SPAM_INTERVAL = 0.008
-local PARRY_COOLDOWN = 0.04
+local SPAM_INTERVAL = 0
+local PARRY_COOLDOWN = 0.02
 
 local AIM_MODES = { "Camera", "Up", "Back", "Left", "Right", "Random" }
 
 local state = {
     autoParry = true,
     autoSpam = true,
-    aimModeIndex = 1, -- 1 = Camera
+    aimModeIndex = 1,
     spamUiCreated = false,
     tiUiCreated = false,
     manualSpamActive = false,
@@ -318,7 +318,6 @@ local function getMouseVec(camera)
     return { 0, 0 }
 end
 
--- Compute modified camera/aim CFrame according to chosen deflection mode
 local function getDeflectedCamCFrame(baseCF)
     local mode = getAimMode()
     if mode == "Camera" then
@@ -561,7 +560,7 @@ local function fireParryOnce(modeLabel)
     return false
 end
 
--- Ball & Target Helpers (supports both match balls and Training balls)
+-- Ball & Target Helpers (supports BOTH real match balls AND any Training ball name)
 local function getMyHRP()
     local char = localPlayer.Character
     if not char then
@@ -574,14 +573,6 @@ local function getMyHRP()
     return nil
 end
 
-local function isPlayerAlive()
-    local alive = Workspace:FindFirstChild("Alive")
-    if not alive then
-        return true
-    end
-    return alive:FindFirstChild(localPlayer.Name) ~= nil
-end
-
 local function extractBallPart(inst)
     if inst:IsA("BasePart") then
         return inst
@@ -591,44 +582,102 @@ local function extractBallPart(inst)
     return nil
 end
 
+local function isPartInsideCharacter(part)
+    local model = part:FindFirstAncestorOfClass("Model")
+    if not model then
+        return false
+    end
+    return model:FindFirstChildOfClass("Humanoid") ~= nil
+end
+
+local function isAnyBallCandidate(obj, part)
+    if not part or not part:IsA("BasePart") then
+        return false
+    end
+    if part.Anchored == true or isPartInsideCharacter(part) then
+        return false
+    end
+    if part.Size.Magnitude > 26 then
+        return false
+    end
+
+    -- 1) Real match ball attributes / names
+    local objName = tostring(obj and obj.Name or "")
+    local partName = tostring(part.Name)
+    if (obj and obj:GetAttribute("realBall") ~= nil) or part:GetAttribute("realBall") ~= nil then
+        return true
+    end
+    if (obj and (obj:GetAttribute("target") ~= nil or obj:GetAttribute("Target") ~= nil))
+        or part:GetAttribute("target") ~= nil or part:GetAttribute("Target") ~= nil then
+        return true
+    end
+    if string.find(string.lower(objName), "ball", 1, true) or string.find(string.lower(partName), "ball", 1, true) then
+        return true
+    end
+
+    -- 2) Training ball: numeric random names (e.g., "695", "1042") or Sphere Part shape
+    if tonumber(objName) ~= nil or tonumber(partName) ~= nil then
+        return true
+    end
+    if part:IsA("Part") and part.Shape == Enum.PartType.Ball then
+        return true
+    end
+    if part:FindFirstChildOfClass("SpecialMesh") and part:FindFirstChildOfClass("SpecialMesh").MeshType == Enum.MeshType.Sphere then
+        return true
+    end
+
+    return false
+end
+
 local function getRealBall(myPos)
     local ballsFolder = Workspace:FindFirstChild("Balls")
-    local fallbackBall = nil
+    local bestFolderInst, bestFolderPart = nil, nil
+    local bestFolderScore = math.huge
 
+    -- Priority 1: Check Workspace.Balls (covers all match balls & any ball stored inside Balls folder regardless of name)
     if ballsFolder then
         for _, inst in ipairs(ballsFolder:GetChildren()) do
             local part = extractBallPart(inst)
-            if part then
+            if part and not part.Anchored then
                 local realAttr = inst:GetAttribute("realBall")
                 if realAttr == nil then
                     realAttr = part:GetAttribute("realBall")
                 end
-                if realAttr == true then
-                    return inst, part
-                end
-                if not fallbackBall then
-                    fallbackBall = { inst, part }
+                local dist = myPos and (part.Position - myPos).Magnitude or 0
+                local score = dist - (realAttr == true and 1000 or 0)
+                if score < bestFolderScore then
+                    bestFolderScore = score
+                    bestFolderInst = inst
+                    bestFolderPart = part
                 end
             end
         end
     end
 
-    if fallbackBall then
-        return fallbackBall[1], fallbackBall[2]
+    if bestFolderPart then
+        return bestFolderInst, bestFolderPart
     end
 
-    -- Fallback for Training / custom ball containers in Workspace
-    local bestPart = nil
-    local bestInst = nil
-    local bestDist = 140
+    -- Priority 2: Scan Workspace for Training balls (any numeric ID name, Sphere part, or moving ball near player)
+    local bestInst, bestPart = nil, nil
+    local bestScore = math.huge
+
     for _, desc in ipairs(Workspace:GetDescendants()) do
-        if desc:IsA("BasePart") and (string.find(string.lower(desc.Name), "ball") or desc:GetAttribute("realBall") ~= nil) then
-            if desc.Anchored == false and desc.Size.Magnitude < 20 and myPos then
-                local d = (desc.Position - myPos).Magnitude
-                if d < bestDist then
-                    bestDist = d
-                    bestPart = desc
-                    bestInst = desc.Parent
+        if desc:IsA("BasePart") then
+            local parentObj = desc.Parent
+            if isAnyBallCandidate(parentObj, desc) then
+                local dist = myPos and (desc.Position - myPos).Magnitude or 0
+                if dist < 190 then
+                    local velMag = desc.AssemblyLinearVelocity.Magnitude
+                    local hasTargetAttr = (desc:GetAttribute("target") ~= nil or desc:GetAttribute("Target") ~= nil)
+                        or (parentObj and (parentObj:GetAttribute("target") ~= nil or parentObj:GetAttribute("Target") ~= nil))
+                    -- Prefer moving balls / balls with target attribute / closest to player
+                    local score = dist - (hasTargetAttr and 300 or 0) - (velMag > 2 and 120 or 0)
+                    if score < bestScore then
+                        bestScore = score
+                        bestPart = desc
+                        bestInst = (parentObj and parentObj:IsA("Model") and parentObj ~= Workspace) and parentObj or desc
+                    end
                 end
             end
         end
@@ -664,7 +713,6 @@ end
 local function isTargetingMe(ballInst, ballPart, ballPos, vel, myPos)
     local targetName = getBallTargetName(ballInst, ballPart)
     if targetName ~= nil then
-        -- In Training mode, target may be a dummy/training target or nil
         if targetName == localPlayer.Name then
             return true
         end
