@@ -20,6 +20,11 @@ local Workspace = game:GetService("Workspace")
 local localPlayer = Players.LocalPlayer
 local playerGui = localPlayer:WaitForChild("PlayerGui")
 
+-- ใส่ Roblox Asset ID ("rbxassetid://...") หรือ getcustomasset("bg.png")
+-- หมายเหตุ: ลิงก์หน้าเว็บ https://pin.it/... ใส่ตรงๆ ไม่ได้ ต้องอัปโหลดภาพหรือใช้ custom asset ก่อนครับ
+local BG_IMAGE = "rbxassetid://6675147490"
+local BG_TRANSPARENCY = 0.72
+
 local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
 local SPAM_INTERVAL = 0
@@ -622,7 +627,73 @@ local function computeDynamicParryRadius(approachSpeed, accel, ping)
     return math.clamp(radius, 7.5, 88)
 end
 
--- Cleanup old GUIs
+-- Stylish UI Helpers
+local function applyGradient(target, c1, c2, angle)
+    local grad = Instance.new("UIGradient")
+    grad.Color = ColorSequence.new(c1, c2)
+    grad.Rotation = angle or 90
+    grad.Parent = target
+    return grad
+end
+
+local function applyBackgroundImage(container, cornerRadius)
+    if type(BG_IMAGE) ~= "string" or BG_IMAGE == "" then
+        return
+    end
+    local bg = Instance.new("ImageLabel")
+    bg.Name = "CustomBgImage"
+    bg.Size = UDim2.fromScale(1, 1)
+    bg.Position = UDim2.fromScale(0, 0)
+    bg.BackgroundTransparency = 1
+    bg.Image = BG_IMAGE
+    bg.ImageTransparency = math.clamp(BG_TRANSPARENCY or 0.72, 0, 1)
+    bg.ScaleType = Enum.ScaleType.Crop
+    bg.ZIndex = 0
+    bg.Parent = container
+    if cornerRadius then
+        Instance.new("UICorner", bg).CornerRadius = cornerRadius
+    end
+end
+
+local function makeDraggable(dragHandle, moveTarget)
+    local dragging = false
+    local dragInput = nil
+    local dragStart = nil
+    local startPos = nil
+
+    dragHandle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = moveTarget.Position
+
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+
+    dragHandle.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and input == dragInput then
+            local delta = input.Position - dragStart
+            moveTarget.Position = UDim2.new(
+                startPos.X.Scale,
+                startPos.X.Offset + delta.X,
+                startPos.Y.Scale,
+                startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+end
+
 for _, name in ipairs({ "AutoParryHubGui", "SpamSeparateGui", "TiSeparateGui" }) do
     local old = playerGui:FindFirstChild(name)
     if old then
@@ -639,16 +710,23 @@ local function styleToggleButton(btn, tagName, isOn)
     if not btn then
         return
     end
+    local grad = btn:FindFirstChildOfClass("UIGradient")
     if isOn then
         btn.Text = string.format("%s (ON)", tagName)
-        btn.BackgroundColor3 = Color3.fromRGB(32, 158, 84)
+        btn.BackgroundColor3 = Color3.fromRGB(28, 168, 92)
+        if grad then
+            grad.Color = ColorSequence.new(Color3.fromRGB(42, 198, 112), Color3.fromRGB(20, 128, 68))
+        end
     else
         btn.Text = string.format("%s (OFF)", tagName)
-        btn.BackgroundColor3 = Color3.fromRGB(168, 44, 54)
+        btn.BackgroundColor3 = Color3.fromRGB(178, 42, 56)
+        if grad then
+            grad.Color = ColorSequence.new(Color3.fromRGB(210, 58, 72), Color3.fromRGB(132, 26, 38))
+        end
     end
 end
 
--- Spawn separate SPAM UI on the LEFT side (never overlaps TI UI on the RIGHT side)
+-- Separate SPAM UI (Left side)
 local function createSpamUi()
     if spamGui then
         return
@@ -663,21 +741,26 @@ local function createSpamUi()
 
     local btn = Instance.new("TextButton")
     btn.Name = "SpamToggleCard"
-    btn.Size = UDim2.fromOffset(132, 54)
-    btn.Position = UDim2.new(0.16, 0, 0.42, 0) -- Left side
+    btn.Size = UDim2.fromOffset(142, 58)
+    btn.Position = UDim2.new(0.14, 0, 0.44, 0)
     btn.BorderSizePixel = 0
     btn.TextColor3 = Color3.fromRGB(255, 255, 255)
     btn.Font = Enum.Font.GothamBold
     btn.TextSize = 15
-    btn.Active = true
-    btn.Draggable = true
+    btn.ZIndex = 2
     btn.Parent = sg
 
-    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
+    local r = UDim.new(0, 12)
+    Instance.new("UICorner", btn).CornerRadius = r
+    applyGradient(btn, Color3.fromRGB(210, 58, 72), Color3.fromRGB(132, 26, 38), 90)
+    applyBackgroundImage(btn, r)
+
     local st = Instance.new("UIStroke", btn)
-    st.Color = Color3.fromRGB(255, 255, 255)
-    st.Transparency = 0.75
-    st.Thickness = 1.2
+    st.Color = Color3.fromRGB(130, 210, 255)
+    st.Transparency = 0.45
+    st.Thickness = 1.5
+
+    makeDraggable(btn, btn)
 
     btn.MouseButton1Click:Connect(function()
         state.manualSpamActive = not state.manualSpamActive
@@ -690,7 +773,7 @@ local function createSpamUi()
     styleToggleButton(spamBtn, "SPAM", state.manualSpamActive)
 end
 
--- Spawn separate TI (Trigger Bot) UI on the RIGHT side (never overlaps SPAM UI on the LEFT side)
+-- Separate TI UI (Right side)
 local function createTiUi()
     if tiGui then
         return
@@ -705,21 +788,26 @@ local function createTiUi()
 
     local btn = Instance.new("TextButton")
     btn.Name = "TiToggleCard"
-    btn.Size = UDim2.fromOffset(132, 54)
-    btn.Position = UDim2.new(0.84, -132, 0.42, 0) -- Right side
+    btn.Size = UDim2.fromOffset(142, 58)
+    btn.Position = UDim2.new(0.86, -142, 0.44, 0)
     btn.BorderSizePixel = 0
     btn.TextColor3 = Color3.fromRGB(255, 255, 255)
     btn.Font = Enum.Font.GothamBold
     btn.TextSize = 15
-    btn.Active = true
-    btn.Draggable = true
+    btn.ZIndex = 2
     btn.Parent = sg
 
-    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
+    local r = UDim.new(0, 12)
+    Instance.new("UICorner", btn).CornerRadius = r
+    applyGradient(btn, Color3.fromRGB(210, 58, 72), Color3.fromRGB(132, 26, 38), 90)
+    applyBackgroundImage(btn, r)
+
     local st = Instance.new("UIStroke", btn)
-    st.Color = Color3.fromRGB(255, 255, 255)
-    st.Transparency = 0.75
-    st.Thickness = 1.2
+    st.Color = Color3.fromRGB(130, 210, 255)
+    st.Transparency = 0.45
+    st.Thickness = 1.5
+
+    makeDraggable(btn, btn)
 
     btn.MouseButton1Click:Connect(function()
         state.triggerBotActive = not state.triggerBotActive
@@ -733,7 +821,7 @@ local function createTiUi()
     styleToggleButton(tiBtn, "TI", state.triggerBotActive)
 end
 
--- Main UI: Auto Parry + Auto Spam + Open SPAM UI + Open TI UI
+-- Styled Main UI
 local mainGui = Instance.new("ScreenGui")
 mainGui.Name = "AutoParryHubGui"
 mainGui.ResetOnSpawn = false
@@ -742,90 +830,123 @@ mainGui.Parent = playerGui
 
 local mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainFrame"
-mainFrame.Size = UDim2.fromOffset(244, 212)
-mainFrame.Position = UDim2.new(0.5, -122, 0.12, 0)
-mainFrame.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+mainFrame.Size = UDim2.fromOffset(258, 224)
+mainFrame.Position = UDim2.new(0.5, -129, 0.11, 0)
+mainFrame.BackgroundColor3 = Color3.fromRGB(18, 22, 32)
 mainFrame.BorderSizePixel = 0
-mainFrame.Active = true
-mainFrame.Draggable = true
 mainFrame.Parent = mainGui
 
-Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 10)
+local mainCorner = UDim.new(0, 14)
+Instance.new("UICorner", mainFrame).CornerRadius = mainCorner
+applyGradient(mainFrame, Color3.fromRGB(24, 30, 46), Color3.fromRGB(14, 17, 26), 135)
+applyBackgroundImage(mainFrame, mainCorner)
+
 local mainStroke = Instance.new("UIStroke", mainFrame)
-mainStroke.Color = Color3.fromRGB(58, 64, 80)
-mainStroke.Thickness = 1
+mainStroke.Color = Color3.fromRGB(88, 145, 255)
+mainStroke.Transparency = 0.35
+mainStroke.Thickness = 1.5
+
+local topBar = Instance.new("Frame")
+topBar.Name = "TopBar"
+topBar.Size = UDim2.new(1, 0, 0, 34)
+topBar.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+topBar.BackgroundTransparency = 0.94
+topBar.BorderSizePixel = 0
+topBar.ZIndex = 2
+topBar.Parent = mainFrame
+Instance.new("UICorner", topBar).CornerRadius = UDim.new(0, 14)
+
+makeDraggable(topBar, mainFrame)
 
 local mainTitle = Instance.new("TextLabel")
-mainTitle.Size = UDim2.new(1, -20, 0, 24)
-mainTitle.Position = UDim2.fromOffset(10, 6)
+mainTitle.Size = UDim2.new(1, -24, 1, 0)
+mainTitle.Position = UDim2.fromOffset(12, 0)
 mainTitle.BackgroundTransparency = 1
-mainTitle.Text = "AUTO PARRY HUB"
-mainTitle.TextColor3 = Color3.fromRGB(235, 240, 250)
-mainTitle.Font = Enum.Font.GothamBold
+mainTitle.Text = "PARRY CONTROL HUB"
+mainTitle.TextColor3 = Color3.fromRGB(240, 246, 255)
+mainTitle.Font = Enum.Font.GothamBlack
 mainTitle.TextSize = 13
 mainTitle.TextXAlignment = Enum.TextXAlignment.Left
-mainTitle.Parent = mainFrame
+mainTitle.ZIndex = 3
+mainTitle.Parent = topBar
 
 local function makeMainButton(yPos)
     local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(1, -20, 0, 32)
-    btn.Position = UDim2.fromOffset(10, yPos)
+    btn.Size = UDim2.new(1, -24, 0, 33)
+    btn.Position = UDim2.fromOffset(12, yPos)
     btn.BorderSizePixel = 0
     btn.TextColor3 = Color3.fromRGB(255, 255, 255)
     btn.Font = Enum.Font.GothamBold
     btn.TextSize = 12
+    btn.ZIndex = 3
     btn.Parent = mainFrame
-    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 7)
+
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 9)
+    applyGradient(btn, Color3.fromRGB(255, 255, 255), Color3.fromRGB(215, 220, 235), 90)
+
+    local bStroke = Instance.new("UIStroke", btn)
+    bStroke.Color = Color3.fromRGB(255, 255, 255)
+    bStroke.Transparency = 0.8
+    bStroke.Thickness = 1
     return btn
 end
 
-local btnAutoParry = makeMainButton(34)
-local btnAutoSpam = makeMainButton(70)
-local btnOpenSpamUi = makeMainButton(106)
-local btnOpenTiUi = makeMainButton(142)
+local btnAutoParry = makeMainButton(42)
+local btnAutoSpam = makeMainButton(80)
+local btnOpenSpamUi = makeMainButton(118)
+local btnOpenTiUi = makeMainButton(156)
 
 local statusLabel = Instance.new("TextLabel")
-statusLabel.Size = UDim2.new(1, -20, 0, 24)
-statusLabel.Position = UDim2.fromOffset(10, 180)
+statusLabel.Size = UDim2.new(1, -24, 0, 22)
+statusLabel.Position = UDim2.fromOffset(12, 194)
 statusLabel.BackgroundTransparency = 1
-statusLabel.TextColor3 = Color3.fromRGB(175, 185, 200)
-statusLabel.Font = Enum.Font.Gotham
+statusLabel.TextColor3 = Color3.fromRGB(185, 200, 225)
+statusLabel.Font = Enum.Font.GothamMedium
 statusLabel.TextSize = 11
 statusLabel.TextXAlignment = Enum.TextXAlignment.Left
 statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+statusLabel.ZIndex = 3
 statusLabel.Parent = mainFrame
+
+local function setButtonGradient(btn, cTop, cBot)
+    btn.BackgroundColor3 = cTop
+    local g = btn:FindFirstChildOfClass("UIGradient")
+    if g then
+        g.Color = ColorSequence.new(cTop, cBot)
+    end
+end
 
 local function refreshUi()
     if state.autoParry then
         btnAutoParry.Text = "Auto Parry (ON)"
-        btnAutoParry.BackgroundColor3 = Color3.fromRGB(35, 155, 85)
+        setButtonGradient(btnAutoParry, Color3.fromRGB(40, 192, 108), Color3.fromRGB(22, 128, 68))
     else
         btnAutoParry.Text = "Auto Parry (OFF)"
-        btnAutoParry.BackgroundColor3 = Color3.fromRGB(165, 45, 55)
+        setButtonGradient(btnAutoParry, Color3.fromRGB(205, 55, 70), Color3.fromRGB(130, 26, 38))
     end
 
     if state.autoSpam then
         btnAutoSpam.Text = "Auto Spam (ON)"
-        btnAutoSpam.BackgroundColor3 = Color3.fromRGB(35, 155, 85)
+        setButtonGradient(btnAutoSpam, Color3.fromRGB(40, 192, 108), Color3.fromRGB(22, 128, 68))
     else
         btnAutoSpam.Text = "Auto Spam (OFF)"
-        btnAutoSpam.BackgroundColor3 = Color3.fromRGB(165, 45, 55)
+        setButtonGradient(btnAutoSpam, Color3.fromRGB(205, 55, 70), Color3.fromRGB(130, 26, 38))
     end
 
     if state.spamUiCreated then
         btnOpenSpamUi.Text = "UI SPAM: Created"
-        btnOpenSpamUi.BackgroundColor3 = Color3.fromRGB(45, 92, 165)
+        setButtonGradient(btnOpenSpamUi, Color3.fromRGB(66, 135, 245), Color3.fromRGB(38, 84, 178))
     else
         btnOpenSpamUi.Text = "Open UI SPAM"
-        btnOpenSpamUi.BackgroundColor3 = Color3.fromRGB(58, 66, 86)
+        setButtonGradient(btnOpenSpamUi, Color3.fromRGB(56, 68, 96), Color3.fromRGB(36, 44, 64))
     end
 
     if state.tiUiCreated then
         btnOpenTiUi.Text = "UI TI: Created"
-        btnOpenTiUi.BackgroundColor3 = Color3.fromRGB(45, 92, 165)
+        setButtonGradient(btnOpenTiUi, Color3.fromRGB(66, 135, 245), Color3.fromRGB(38, 84, 178))
     else
         btnOpenTiUi.Text = "Open UI TI"
-        btnOpenTiUi.BackgroundColor3 = Color3.fromRGB(58, 66, 86)
+        setButtonGradient(btnOpenTiUi, Color3.fromRGB(56, 68, 96), Color3.fromRGB(36, 44, 64))
     end
 
     styleToggleButton(spamBtn, "SPAM", state.manualSpamActive)
