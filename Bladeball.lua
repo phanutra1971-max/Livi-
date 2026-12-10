@@ -23,7 +23,7 @@ local localPlayer = Players.LocalPlayer
 local playerGui = localPlayer:WaitForChild("PlayerGui")
 
 -- Supports direct image URL (https://...), API/CDN image URL, numeric ID, or "rbxassetid://ID"
-local BG_IMAGE = "rbxassetid://6675147490"
+local BG_IMAGE = "https://i.ibb.co/kstfvFPQ/4097491b-a3e0-438d-a785-65b5dfee2645.jpg"
 local BG_TRANSPARENCY = 0.55
 
 local DEFAULT_TOKEN = "OK"
