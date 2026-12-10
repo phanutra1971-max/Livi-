@@ -25,10 +25,10 @@ local BG_TRANSPARENCY = 0.65
 
 local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
-local SPAM_INTERVAL = 0
-local PARRY_COOLDOWN = 0.04
-local SPAM_WINDOW = 0.125
-local SPAM_ENEMY_PROXIMITY = 30
+local SPAM_INTERVAL = 0.008
+local PARRY_COOLDOWN = 0.03
+local SPAM_WINDOW = 0.15
+local SPAM_ENEMY_PROXIMITY = 24
 
 local AIM_MODES = { "Camera", "Up", "Back", "Left", "Right", "Random" }
 
@@ -49,6 +49,7 @@ local state = {
     parriedThisTurn = false,
     triggeredThisTurn = false,
     lastApproachSpeed = 0,
+    lastVelMag = 0,
     lastDist = math.huge,
     lastBallRef = nil,
     lastStatus = "Ready",
@@ -426,7 +427,7 @@ end
 local function fireParryOnce(modeLabel, countAsParryEvent)
     local refs = resolveRefs(false) or resolveRefs(true)
     if not refs then
-        state.lastStatus = "Waiting PRY..."
+        state.lastStatus = "No PRY Ref"
         return false
     end
 
@@ -451,7 +452,7 @@ local function fireParryOnce(modeLabel, countAsParryEvent)
     then
         refs = resolveRefs(true)
         if not refs then
-            state.lastStatus = "Incomplete refs"
+            state.lastStatus = "Bad PRY Box"
             return false
         end
         _, seqIdx = readBox(refs.boxSeq)
@@ -581,7 +582,7 @@ local function fireParryOnce(modeLabel, countAsParryEvent)
                 recordParryEvent()
             end
         end
-        state.lastStatus = string.format("%s[%s] | #%d", modeLabel, getAimMode(), nextSeq)
+        state.lastStatus = string.format("%s[%s] #%d", modeLabel, getAimMode(), nextSeq)
         syncBir(refs)
         return true
     end
@@ -589,7 +590,6 @@ local function fireParryOnce(modeLabel, countAsParryEvent)
     return false
 end
 
--- Ball & Target Helpers
 local function getMyHRP()
     local char = localPlayer.Character
     if not char then
@@ -619,51 +619,14 @@ local function isPartInsideCharacter(part)
     return model:FindFirstChildOfClass("Humanoid") ~= nil
 end
 
-local function isAnyBallCandidate(obj, part)
-    if not part or not part:IsA("BasePart") then
-        return false
-    end
-    if part.Anchored == true or isPartInsideCharacter(part) then
-        return false
-    end
-    if part.Size.Magnitude > 26 then
-        return false
-    end
-
-    local objName = tostring(obj and obj.Name or "")
-    local partName = tostring(part.Name)
-    if (obj and obj:GetAttribute("realBall") ~= nil) or part:GetAttribute("realBall") ~= nil then
-        return true
-    end
-    if (obj and (obj:GetAttribute("target") ~= nil or obj:GetAttribute("Target") ~= nil))
-        or part:GetAttribute("target") ~= nil or part:GetAttribute("Target") ~= nil then
-        return true
-    end
-    if string.find(string.lower(objName), "ball", 1, true) or string.find(string.lower(partName), "ball", 1, true) then
-        return true
-    end
-    if tonumber(objName) ~= nil or tonumber(partName) ~= nil then
-        return true
-    end
-    if part:IsA("Part") and part.Shape == Enum.PartType.Ball then
-        return true
-    end
-    if part:FindFirstChildOfClass("SpecialMesh") and part:FindFirstChildOfClass("SpecialMesh").MeshType == Enum.MeshType.Sphere then
-        return true
-    end
-
-    return false
-end
-
 local function getRealBall(myPos)
     local ballsFolder = Workspace:FindFirstChild("Balls")
     local trainingBallsFolder = Workspace:FindFirstChild("TrainingBalls")
 
-    local bestFolderInst, bestFolderPart = nil, nil
-    local bestFolderScore = math.huge
-
-    -- 1) Priority: Workspace.Balls (match balls)
+    -- 1) Match balls in Workspace.Balls
     if ballsFolder then
+        local bestInst, bestPart = nil, nil
+        local bestScore = math.huge
         for _, inst in ipairs(ballsFolder:GetChildren()) do
             local part = extractBallPart(inst)
             if part and not part.Anchored then
@@ -673,72 +636,45 @@ local function getRealBall(myPos)
                 end
                 local dist = myPos and (part.Position - myPos).Magnitude or 0
                 local score = dist - (realAttr == true and 1000 or 0)
-                if score < bestFolderScore then
-                    bestFolderScore = score
-                    bestFolderInst = inst
-                    bestFolderPart = part
+                if score < bestScore then
+                    bestScore = score
+                    bestInst = inst
+                    bestPart = part
                 end
             end
         end
+        if bestPart then
+            return bestInst, bestPart
+        end
     end
 
-    if bestFolderPart then
-        return bestFolderInst, bestFolderPart
-    end
-
-    -- 2) Priority: Workspace.TrainingBalls (random names on every ball/spawn)
+    -- 2) Training balls in Workspace.TrainingBalls (random names every spawn)
     if trainingBallsFolder then
-        local bestTrainInst, bestTrainPart = nil, nil
-        local bestTrainScore = math.huge
-
+        local bestInst, bestPart = nil, nil
+        local bestScore = math.huge
         for _, desc in ipairs(trainingBallsFolder:GetDescendants()) do
-            if desc:IsA("BasePart") and not desc.Anchored and not isPartInsideCharacter(desc) and desc.Size.Magnitude < 26 then
+            if desc:IsA("BasePart") and not desc.Anchored and not isPartInsideCharacter(desc) and desc.Size.Magnitude < 30 then
                 local dist = myPos and (desc.Position - myPos).Magnitude or 0
-                if dist < 200 then
+                if dist < 240 then
                     local velMag = desc.AssemblyLinearVelocity.Magnitude
                     local parentModel = desc:FindFirstAncestorOfClass("Model")
                     local targetInst = (parentModel and parentModel ~= trainingBallsFolder) and parentModel or desc
-                    -- Prefer moving or recently active training balls closest to player
-                    local score = dist - (velMag > 1.5 and 180 or 0)
-                    if score < bestTrainScore then
-                        bestTrainScore = score
-                        bestTrainInst = targetInst
-                        bestTrainPart = desc
-                    end
-                end
-            end
-        end
-
-        if bestTrainPart then
-            return bestTrainInst, bestTrainPart
-        end
-    end
-
-    -- 3) Fallback scan in Workspace if neither folder has active ball
-    local bestInst, bestPart = nil, nil
-    local bestScore = math.huge
-
-    for _, desc in ipairs(Workspace:GetDescendants()) do
-        if desc:IsA("BasePart") then
-            local parentObj = desc.Parent
-            if isAnyBallCandidate(parentObj, desc) then
-                local dist = myPos and (desc.Position - myPos).Magnitude or 0
-                if dist < 190 then
-                    local velMag = desc.AssemblyLinearVelocity.Magnitude
-                    local hasTargetAttr = (desc:GetAttribute("target") ~= nil or desc:GetAttribute("Target") ~= nil)
-                        or (parentObj and (parentObj:GetAttribute("target") ~= nil or parentObj:GetAttribute("Target") ~= nil))
-                    local score = dist - (hasTargetAttr and 300 or 0) - (velMag > 2 and 120 or 0)
+                    -- Prioritize moving/dropping ball closest to player
+                    local score = dist - (velMag > 0.5 and 220 or 0)
                     if score < bestScore then
                         bestScore = score
+                        bestInst = targetInst
                         bestPart = desc
-                        bestInst = (parentObj and parentObj:IsA("Model") and parentObj ~= Workspace) and parentObj or desc
                     end
                 end
             end
         end
+        if bestPart then
+            return bestInst, bestPart
+        end
     end
 
-    return bestInst, bestPart
+    return nil, nil
 end
 
 local function getBallTargetName(ballInst, ballPart)
@@ -765,30 +701,43 @@ local function getBallTargetName(ballInst, ballPart)
     return nil
 end
 
+-- Reliable targeting check for both real matches and TrainingBalls
 local function isTargetingMe(ballInst, ballPart, ballPos, vel, myPos)
+    local inTrainingFolder = (ballPart and ballPart:IsDescendantOf(Workspace:FindFirstChild("TrainingBalls") or game))
+        or (ballInst and ballInst:IsDescendantOf(Workspace:FindFirstChild("TrainingBalls") or game))
+
     local targetName = getBallTargetName(ballInst, ballPart)
-    if targetName ~= nil then
+    if targetName ~= nil and targetName ~= "" then
         if targetName == localPlayer.Name then
             return true
         end
-        local alive = Workspace:FindFirstChild("Alive")
-        if alive and alive:FindFirstChild(localPlayer.Name) then
-            return false
+        -- In TrainingBalls, don't block if target attribute is dummy/bot/random
+        if not inTrainingFolder then
+            local alive = Workspace:FindFirstChild("Alive")
+            if alive and alive:FindFirstChild(localPlayer.Name) then
+                return false
+            end
         end
     end
 
     local speed = vel.Magnitude
-    if speed > 2.5 then
+    if speed > 1.5 then
         local toMe = myPos - ballPos
         if toMe.Magnitude > 0.01 then
             local dot = vel.Unit:Dot(toMe.Unit)
             local horizOffset = Vector3.new(toMe.X, 0, toMe.Z).Magnitude
-            if ballPos.Y > myPos.Y + 7 and horizOffset < 22 and vel.Y < -5 then
+            -- High drop ball from above
+            if ballPos.Y > myPos.Y + 5 and horizOffset < 28 and vel.Y < -3 then
+                return dot >= 0.05
+            end
+            -- Training balls often bounce/arc at wider angles
+            if inTrainingFolder then
                 return dot >= 0.12
             end
-            return dot >= 0.28
+            return dot >= 0.24
         end
     end
+
     return true
 end
 
@@ -815,23 +764,23 @@ end
 
 local function computeAggressiveParryRadius(dist, approachSpeed, accel, ping, isHighDrop, dropSpeed)
     local clampedPing = math.clamp(ping, 0.005, 0.28)
-    local effectiveSpeed = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.92) or approachSpeed)
-    local speedBonus = math.max(0, effectiveSpeed - 12) * 0.24
-    local accelBonus = math.max(0, accel) * 0.045
-    local pingLead = effectiveSpeed * clampedPing * 1.2
+    local effectiveSpeed = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.95) or approachSpeed)
+    local speedBonus = math.max(0, effectiveSpeed - 10) * 0.26
+    local accelBonus = math.max(0, accel) * 0.05
+    local pingLead = effectiveSpeed * clampedPing * 1.25
     local ttiLead = 0
-    if effectiveSpeed > 20 then
+    if effectiveSpeed > 18 then
         local tti = dist / effectiveSpeed
-        if tti <= 0.28 then
-            ttiLead = effectiveSpeed * 0.075
+        if tti <= 0.30 then
+            ttiLead = effectiveSpeed * 0.08
         end
     end
-    local dropBonus = isHighDrop and 6.0 or 0
-    local radius = 9.5 + speedBonus + accelBonus + pingLead + ttiLead + dropBonus
-    return math.clamp(radius, 9.5, 130)
+    local dropBonus = isHighDrop and 7.5 or 0
+    local radius = 11.0 + speedBonus + accelBonus + pingLead + ttiLead + dropBonus
+    return math.clamp(radius, 11.0, 135)
 end
 
--- Stylish UI Helpers
+-- UI Helpers
 local function applyGradient(target, c1, c2, angle)
     local grad = Instance.new("UIGradient")
     grad.Color = ColorSequence.new(c1, c2)
@@ -930,7 +879,6 @@ local function styleToggleButton(btn, tagName, isOn)
     end
 end
 
--- Separate SPAM UI (Left side)
 local function createSpamUi()
     if spamGui then
         return
@@ -977,7 +925,6 @@ local function createSpamUi()
     styleToggleButton(spamBtn, "SPAM", state.manualSpamActive)
 end
 
--- Separate TI UI (Right side)
 local function createTiUi()
     if tiGui then
         return
@@ -1025,7 +972,6 @@ local function createTiUi()
     styleToggleButton(tiBtn, "TI", state.triggerBotActive)
 end
 
--- Styled Main UI
 local mainGui = Instance.new("ScreenGui")
 mainGui.Name = "AutoParryHubGui"
 mainGui.ResetOnSpawn = false
@@ -1193,7 +1139,6 @@ btnOpenTiUi.MouseButton1Click:Connect(function()
     refreshUi()
 end)
 
--- Main Loop
 local clashSpamAcc = 0
 local manualSpamAcc = 0
 local wasTargeted = false
@@ -1229,6 +1174,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.parriedThisTurn = false
         state.triggeredThisTurn = false
         state.lastApproachSpeed = 0
+        state.lastVelMag = 0
         state.lastDist = math.huge
         return
     end
@@ -1241,6 +1187,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.parriedThisTurn = false
         state.triggeredThisTurn = false
         state.lastApproachSpeed = 0
+        state.lastVelMag = 0
         state.lastDist = math.huge
         state.lastBallRef = nil
         return
@@ -1251,6 +1198,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.parriedThisTurn = false
         state.triggeredThisTurn = false
         state.lastApproachSpeed = 0
+        state.lastVelMag = 0
         state.lastDist = math.huge
     end
 
@@ -1267,6 +1215,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.parriedThisTurn = false
         state.triggeredThisTurn = false
         state.lastApproachSpeed = 0
+        state.lastVelMag = speed
         state.lastDist = dist
         return
     end
@@ -1285,15 +1234,16 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
     end
 
     local dropSpeed = math.max(0, -vel.Y)
-    local isHighDrop = (ballPos.Y > myPos.Y + 7) and (vel.Y < -6) and (dist < 62)
-    local effectiveApproach = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.9) or approachSpeed)
+    local isHighDrop = (ballPos.Y > myPos.Y + 5) and (vel.Y < -4) and (dist < 70)
+    local effectiveApproach = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.95) or approachSpeed)
 
-    if state.parriedThisTurn and (effectiveApproach > state.lastApproachSpeed * 1.3 + 12) and dist < 48 then
+    -- Reset turn lock if ball gets closer with strong speed or speed spikes sharply
+    if state.parriedThisTurn and ((effectiveApproach > state.lastApproachSpeed * 1.2 + 8 and dist < 52) or (speed > state.lastVelMag * 1.35 + 10 and dist < 45)) then
         state.parriedThisTurn = false
     end
 
-    if state.triggerBotActive and not state.triggeredThisTurn and (effectiveApproach > 4 or speed > 10) then
-        if (os.clock() - state.lastTriggerClock) >= 0.04 then
+    if state.triggerBotActive and not state.triggeredThisTurn and (effectiveApproach > 3 or speed > 8) then
+        if (os.clock() - state.lastTriggerClock) >= 0.03 then
             local fired = pcall(fireParryOnce, "TI", true)
             if fired then
                 state.triggeredThisTurn = true
@@ -1309,6 +1259,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         accel = (effectiveApproach - state.lastApproachSpeed) / dt
     end
     state.lastApproachSpeed = effectiveApproach
+    state.lastVelMag = speed
     state.lastDist = dist
 
     local enemyDist = getNearestEnemyDistance(myPos)
@@ -1319,9 +1270,9 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
 
     local dynamicRadius = computeAggressiveParryRadius(dist, effectiveApproach, accel, ping, isHighDrop, dropSpeed)
 
-    -- Gate Auto Spam: requires nearby enemy AND at least 2 parries within 0.15s
+    -- Auto Spam requires nearby enemy AND 2 parries within 0.15s
     local enemyNearby = (enemyDist <= SPAM_ENEMY_PROXIMITY)
-    local spamBallRange = math.clamp(24 + (speed * 0.09), 24, 42)
+    local spamBallRange = math.clamp(25 + (speed * 0.1), 25, 45)
     local inSpamClash = state.autoSpam
         and enemyNearby
         and hasTwoParriesInWindow()
@@ -1342,11 +1293,11 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         clashSpamAcc = 0
     end
 
-    if state.autoParry and not state.parriedThisTurn and effectiveApproach > 0.8 then
-        local predictedDist = math.max(0, dist - (effectiveApproach * math.clamp(ping, 0.005, 0.26)))
-        local dropTrigger = isHighDrop and (dist <= math.max(dynamicRadius, 24))
+    if state.autoParry and not state.parriedThisTurn and (effectiveApproach > 0.5 or isHighDrop) then
+        local predictedDist = math.max(0, dist - (effectiveApproach * math.clamp(ping, 0.005, 0.28)))
+        local dropTrigger = isHighDrop and (dist <= math.max(dynamicRadius, 28))
 
-        if dist <= dynamicRadius or predictedDist <= (dynamicRadius * 0.95) or dropTrigger then
+        if dist <= dynamicRadius or predictedDist <= (dynamicRadius * 0.98) or dropTrigger then
             local cooldownPassed = (os.clock() - state.lastParryClock) >= PARRY_COOLDOWN
             if cooldownPassed then
                 local fired = pcall(fireParryOnce, isHighDrop and "DROP_PARRY" or string.format("PARRY(R:%.0f)", dynamicRadius), true)
