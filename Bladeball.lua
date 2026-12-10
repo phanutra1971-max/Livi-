@@ -26,15 +26,15 @@ local SPAM_INTERVAL = 0.01
 
 local state = {
     autoParry = true,
-    autoSpam = false,
+    autoSpam = true,
     manualSpam = false,
     triggerBot = false,
+    subUiVisible = true,
     destroyed = false,
     parryCount = 0,
     spamCount = 0,
     lastParryClock = 0,
     lastTriggerClock = 0,
-    lastBallId = nil,
     parriedThisTurn = false,
     triggeredThisTurn = false,
     lastApproachSpeed = 0,
@@ -481,7 +481,7 @@ local function fireParryOnce(modeLabel)
         rawset(refs.boxK1, k1Idx or 4, newK1)
         rawset(refs.boxK2, k2Idx or 4, r32)
         state.lastParryClock = os.clock()
-        if modeLabel == "SPAM" or modeLabel == "MAN_SPAM" then
+        if modeLabel == "SPAM" or modeLabel == "MSPAM" then
             state.spamCount += 1
         else
             state.parryCount += 1
@@ -612,7 +612,6 @@ local function getNearestEnemyDistance(myPos)
     return minDist
 end
 
--- Tighter radius on slow balls, wider on fast balls
 local function computeDynamicParryRadius(approachSpeed, accel, ping)
     local clampedPing = math.clamp(ping, 0.01, 0.25)
     local speedFactor = math.max(0, approachSpeed - 18) * 0.16
@@ -622,56 +621,22 @@ local function computeDynamicParryRadius(approachSpeed, accel, ping)
     return math.clamp(radius, 7.5, 88)
 end
 
--- Build Checkbox / Tick UI
-local oldGui = playerGui:FindFirstChild("AutoParryHubGui")
-if oldGui then
-    oldGui:Destroy()
+-- Cleanup old GUIs
+for _, name in ipairs({ "AutoParryHubGui", "MSpamTriggerGui" }) do
+    local old = playerGui:FindFirstChild(name)
+    if old then
+        old:Destroy()
+    end
 end
 
-local screenGui = Instance.new("ScreenGui")
-screenGui.Name = "AutoParryHubGui"
-screenGui.ResetOnSpawn = false
-screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-screenGui.Parent = playerGui
-
-local frame = Instance.new("Frame")
-frame.Name = "MainFrame"
-frame.Size = UDim2.fromOffset(252, 224)
-frame.Position = UDim2.new(0.5, -126, 0.14, 0)
-frame.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
-frame.BorderSizePixel = 0
-frame.Active = true
-frame.Draggable = true
-frame.Parent = screenGui
-
-local frameCorner = Instance.new("UICorner")
-frameCorner.CornerRadius = UDim.new(0, 10)
-frameCorner.Parent = frame
-
-local frameStroke = Instance.new("UIStroke")
-frameStroke.Color = Color3.fromRGB(58, 64, 80)
-frameStroke.Thickness = 1
-frameStroke.Parent = frame
-
-local title = Instance.new("TextLabel")
-title.Size = UDim2.new(1, -20, 0, 24)
-title.Position = UDim2.fromOffset(10, 6)
-title.BackgroundTransparency = 1
-title.Text = "PARRY & TRIGGER HUB"
-title.TextColor3 = Color3.fromRGB(235, 240, 250)
-title.Font = Enum.Font.GothamBold
-title.TextSize = 13
-title.TextXAlignment = Enum.TextXAlignment.Left
-title.Parent = frame
-
-local function makeTickRow(yPos, labelText, getCheckedFn, onToggleFn)
+local function makeTickRow(parent, yPos, labelText, getCheckedFn, onToggleFn)
     local row = Instance.new("TextButton")
     row.Size = UDim2.new(1, -20, 0, 34)
     row.Position = UDim2.fromOffset(10, yPos)
     row.BackgroundColor3 = Color3.fromRGB(30, 33, 42)
     row.BorderSizePixel = 0
     row.Text = ""
-    row.Parent = frame
+    row.Parent = parent
 
     local rowCorner = Instance.new("UICorner")
     rowCorner.CornerRadius = UDim.new(0, 8)
@@ -727,53 +692,178 @@ local function makeTickRow(yPos, labelText, getCheckedFn, onToggleFn)
     end
 end
 
-local refreshAutoParryTick = makeTickRow(34, "Auto Parry (Smart)", function()
+-- 1) Main UI (Auto Parry + Auto Spam + Launcher for Sub-UI)
+local mainGui = Instance.new("ScreenGui")
+mainGui.Name = "AutoParryHubGui"
+mainGui.ResetOnSpawn = false
+mainGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+mainGui.Parent = playerGui
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainFrame"
+mainFrame.Size = UDim2.fromOffset(244, 186)
+mainFrame.Position = UDim2.new(0.5, -260, 0.14, 0)
+mainFrame.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+mainFrame.BorderSizePixel = 0
+mainFrame.Active = true
+mainFrame.Draggable = true
+mainFrame.Parent = mainGui
+
+Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 10)
+local mainStroke = Instance.new("UIStroke", mainFrame)
+mainStroke.Color = Color3.fromRGB(58, 64, 80)
+mainStroke.Thickness = 1
+
+local mainTitle = Instance.new("TextLabel")
+mainTitle.Size = UDim2.new(1, -20, 0, 24)
+mainTitle.Position = UDim2.fromOffset(10, 6)
+mainTitle.BackgroundTransparency = 1
+mainTitle.Text = "AUTO PARRY HUB"
+mainTitle.TextColor3 = Color3.fromRGB(235, 240, 250)
+mainTitle.Font = Enum.Font.GothamBold
+mainTitle.TextSize = 13
+mainTitle.TextXAlignment = Enum.TextXAlignment.Left
+mainTitle.Parent = mainFrame
+
+local refreshMainParryTick = makeTickRow(mainFrame, 34, "Auto Parry (Smart)", function()
     return state.autoParry
 end, function()
     state.autoParry = not state.autoParry
     state.lastStatus = state.autoParry and "AutoParry ON" or "AutoParry OFF"
 end)
 
-local refreshAutoSpamTick = makeTickRow(72, "Auto Spam (Clash 0.01s)", function()
+local refreshMainSpamTick = makeTickRow(mainFrame, 72, "Auto Spam (Clash 0.01s)", function()
     return state.autoSpam
 end, function()
     state.autoSpam = not state.autoSpam
     state.lastStatus = state.autoSpam and "AutoSpam ON" or "AutoSpam OFF"
 end)
 
-local refreshManualSpamTick = makeTickRow(110, "Manual Spam (0.01s)", function()
+local openSubUiBtn = Instance.new("TextButton")
+openSubUiBtn.Name = "OpenMSpamTriggerBtn"
+openSubUiBtn.Size = UDim2.new(1, -20, 0, 30)
+openSubUiBtn.Position = UDim2.fromOffset(10, 112)
+openSubUiBtn.BackgroundColor3 = Color3.fromRGB(48, 76, 138)
+openSubUiBtn.BorderSizePixel = 0
+openSubUiBtn.Text = "MSpam & Trigger UI"
+openSubUiBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+openSubUiBtn.Font = Enum.Font.GothamBold
+openSubUiBtn.TextSize = 12
+openSubUiBtn.Parent = mainFrame
+Instance.new("UICorner", openSubUiBtn).CornerRadius = UDim.new(0, 7)
+
+local mainStatus = Instance.new("TextLabel")
+mainStatus.Size = UDim2.new(1, -20, 0, 24)
+mainStatus.Position = UDim2.fromOffset(10, 148)
+mainStatus.BackgroundTransparency = 1
+mainStatus.TextColor3 = Color3.fromRGB(175, 185, 200)
+mainStatus.Font = Enum.Font.Gotham
+mainStatus.TextSize = 11
+mainStatus.TextXAlignment = Enum.TextXAlignment.Left
+mainStatus.TextTruncate = Enum.TextTruncate.AtEnd
+mainStatus.Parent = mainFrame
+
+-- 2) Separate Sub-UI (Manual Spam + Trigger Bot)
+local subGui = Instance.new("ScreenGui")
+subGui.Name = "MSpamTriggerGui"
+subGui.ResetOnSpawn = false
+subGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+subGui.Parent = playerGui
+
+local subFrame = Instance.new("Frame")
+subFrame.Name = "SubFrame"
+subFrame.Size = UDim2.fromOffset(244, 152)
+subFrame.Position = UDim2.new(0.5, 16, 0.14, 0)
+subFrame.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+subFrame.BorderSizePixel = 0
+subFrame.Active = true
+subFrame.Draggable = true
+subFrame.Visible = state.subUiVisible
+subFrame.Parent = subGui
+
+Instance.new("UICorner", subFrame).CornerRadius = UDim.new(0, 10)
+local subStroke = Instance.new("UIStroke", subFrame)
+subStroke.Color = Color3.fromRGB(58, 64, 80)
+subStroke.Thickness = 1
+
+local subTitle = Instance.new("TextLabel")
+subTitle.Size = UDim2.new(1, -44, 0, 24)
+subTitle.Position = UDim2.fromOffset(10, 6)
+subTitle.BackgroundTransparency = 1
+subTitle.Text = "MSPAM & TRIGGER"
+subTitle.TextColor3 = Color3.fromRGB(235, 240, 250)
+subTitle.Font = Enum.Font.GothamBold
+subTitle.TextSize = 13
+subTitle.TextXAlignment = Enum.TextXAlignment.Left
+subTitle.Parent = subFrame
+
+local closeSubBtn = Instance.new("TextButton")
+closeSubBtn.Size = UDim2.fromOffset(24, 22)
+closeSubBtn.Position = UDim2.new(1, -34, 0, 7)
+closeSubBtn.BackgroundColor3 = Color3.fromRGB(50, 55, 68)
+closeSubBtn.BorderSizePixel = 0
+closeSubBtn.Text = "X"
+closeSubBtn.TextColor3 = Color3.fromRGB(235, 240, 250)
+closeSubBtn.Font = Enum.Font.GothamBold
+closeSubBtn.TextSize = 11
+closeSubBtn.Parent = subFrame
+Instance.new("UICorner", closeSubBtn).CornerRadius = UDim.new(0, 6)
+
+local refreshManualSpamTick = makeTickRow(subFrame, 34, "MSpam (0.01s)", function()
     return state.manualSpam
 end, function()
     state.manualSpam = not state.manualSpam
-    state.lastStatus = state.manualSpam and "ManualSpam ON" or "ManualSpam OFF"
+    state.lastStatus = state.manualSpam and "MSpam ON" or "MSpam OFF"
 end)
 
-local refreshTriggerBotTick = makeTickRow(148, "Trigger Bot (Instant)", function()
+local refreshTriggerBotTick = makeTickRow(subFrame, 72, "Trigger Bot (Instant)", function()
     return state.triggerBot
 end, function()
     state.triggerBot = not state.triggerBot
     state.triggeredThisTurn = false
-    state.lastStatus = state.triggerBot and "TriggerBot ON" or "TriggerBot OFF"
+    state.lastStatus = state.triggerBot and "Trigger ON" or "Trigger OFF"
 end)
 
-local statusLabel = Instance.new("TextLabel")
-statusLabel.Size = UDim2.new(1, -20, 0, 24)
-statusLabel.Position = UDim2.fromOffset(10, 190)
-statusLabel.BackgroundTransparency = 1
-statusLabel.TextColor3 = Color3.fromRGB(175, 185, 200)
-statusLabel.Font = Enum.Font.Gotham
-statusLabel.TextSize = 11
-statusLabel.TextXAlignment = Enum.TextXAlignment.Left
-statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
-statusLabel.Parent = frame
+local subStatus = Instance.new("TextLabel")
+subStatus.Size = UDim2.new(1, -20, 0, 24)
+subStatus.Position = UDim2.fromOffset(10, 114)
+subStatus.BackgroundTransparency = 1
+subStatus.TextColor3 = Color3.fromRGB(175, 185, 200)
+subStatus.Font = Enum.Font.Gotham
+subStatus.TextSize = 11
+subStatus.TextXAlignment = Enum.TextXAlignment.Left
+subStatus.TextTruncate = Enum.TextTruncate.AtEnd
+subStatus.Parent = subFrame
 
 local function refreshUi()
-    refreshAutoParryTick()
-    refreshAutoSpamTick()
+    refreshMainParryTick()
+    refreshMainSpamTick()
     refreshManualSpamTick()
     refreshTriggerBotTick()
-    statusLabel.Text = string.format("P:%d | S:%d | %s", state.parryCount, state.spamCount, state.lastStatus)
+
+    subFrame.Visible = state.subUiVisible
+    if state.subUiVisible then
+        openSubUiBtn.Text = "MSpam & Trigger UI: SHOWN"
+        openSubUiBtn.BackgroundColor3 = Color3.fromRGB(48, 76, 138)
+    else
+        openSubUiBtn.Text = "Open MSpam & Trigger UI"
+        openSubUiBtn.BackgroundColor3 = Color3.fromRGB(36, 40, 50)
+    end
+
+    local infoText = string.format("P:%d | S:%d | %s", state.parryCount, state.spamCount, state.lastStatus)
+    mainStatus.Text = infoText
+    subStatus.Text = infoText
 end
+
+openSubUiBtn.MouseButton1Click:Connect(function()
+    state.subUiVisible = not state.subUiVisible
+    refreshUi()
+end)
+
+closeSubBtn.MouseButton1Click:Connect(function()
+    state.subUiVisible = false
+    refreshUi()
+end)
 
 -- Main Loop
 local clashSpamAcc = 0
@@ -790,7 +880,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         return
     end
 
-    -- 1) Manual Spam: fires continuously every 0.01s whenever ticked ON
+    -- 1) MSpam: fires every 0.01s when ticked ON in the separate UI
     if state.manualSpam then
         manualSpamAcc += dt
         if manualSpamAcc >= SPAM_INTERVAL then
@@ -798,7 +888,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
             if manualSpamAcc >= SPAM_INTERVAL then
                 manualSpamAcc = 0
             end
-            pcall(fireParryOnce, "MAN_SPAM")
+            pcall(fireParryOnce, "MSPAM")
             refreshUi()
         end
     else
@@ -854,7 +944,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         approachSpeed = math.max(0, vel:Dot(toMe.Unit))
     end
 
-    -- 2) Trigger Bot: fires immediately as soon as ball targets & rushes toward player (any distance)
+    -- 2) Trigger Bot: fires immediately when ball targets & rushes toward player (any distance)
     if state.triggerBot and not state.triggeredThisTurn and (approachSpeed > 6 or speed > 12) then
         if (os.clock() - state.lastTriggerClock) >= 0.08 then
             local fired = pcall(fireParryOnce, "TRIG")
@@ -932,8 +1022,11 @@ local function destroyAll()
         hbConn:Disconnect()
         hbConn = nil
     end
-    if screenGui then
-        screenGui:Destroy()
+    if mainGui then
+        mainGui:Destroy()
+    end
+    if subGui then
+        subGui:Destroy()
     end
     if rawget(env, "AutoParryHub") == api then
         rawset(env, "AutoParryHub", nil)
@@ -956,6 +1049,10 @@ api = {
     SetTriggerBot = function(v)
         state.triggerBot = (v == true)
         state.triggeredThisTurn = false
+        refreshUi()
+    end,
+    SetSubUiVisible = function(v)
+        state.subUiVisible = (v == true)
         refreshUi()
     end,
     Destroy = destroyAll,
