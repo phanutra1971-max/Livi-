@@ -24,24 +24,33 @@ local playerGui = localPlayer:WaitForChild("PlayerGui")
 local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
 local SPAM_INTERVAL = 0
-local FURY_BURST_COUNT = 34
+local FURY_FIRST_BURST = 24
+local FURY_MAX_TOTAL_COUNT = 35
 local FURY_BURST_DELAY = 0.01
-local PARRY_COOLDOWN = 0.032
-local SPAM_BURST_WINDOW = 0.2
+local FURY_SYNC_WAIT = 0.1
+local FURY_STEP_DELAY = 0.1
+local FURY_CATCH_RADIUS = 3
+local PARRY_COOLDOWN = 0.05
+local SPAM_BURST_WINDOW = 0.125
 local SPAM_ENEMY_RANGE = 32
-local SPAM_BALL_RANGE = 44
+local SPAM_BALL_RANGE = 50
 
 local AIM_MODES = { "Camera", "Straight", "Up", "Back", "Left", "Right", "Random" }
 
 local state = {
     autoParry = true,
     autoSpam = true,
+    autoFury = false,
     aimModeIndex = 1,
     boostFps = false,
     spamUiCreated = false,
     tiUiCreated = false,
-    furyUiCreated = false,
     furyBurstRunning = false,
+    furyHoldingForCatch = false,
+    furyFiredThisCatch = false,
+    lastFuryCatch = false,
+    lastFuryActive = false,
+    furyStartParryCount = nil,
     manualSpamActive = false,
     triggerBotActive = false,
     hubVisible = true,
@@ -57,7 +66,7 @@ local state = {
     lastApproachSpeed = 0,
     lastVelMag = 0,
     lastDist = math.huge,
-    lastMyPos = nil,
+    lastBallPos = nil,
     lastBallRef = nil,
     cachedRefs = nil,
     lastRefCheck = 0,
@@ -65,6 +74,24 @@ local state = {
 }
 
 local api = nil
+
+local function resetParryTracking()
+    state.parriedThisTurn = false
+    state.triggeredThisTurn = false
+    state.lastApproachSpeed = 0
+    state.lastVelMag = 0
+    state.lastDist = math.huge
+    state.lastBallPos = nil
+    state.lastParryClock = os.clock()
+end
+
+local function resetFuryCycleState()
+    state.furyHoldingForCatch = false
+    state.furyFiredThisCatch = false
+    state.lastFuryCatch = false
+    state.lastFuryActive = false
+    state.furyStartParryCount = nil
+end
 
 local function recordParryEvent()
     local now = os.clock()
@@ -83,7 +110,8 @@ local function hasRapidParryExchange()
     local now = os.clock()
     local count = 0
     for i = 1, #state.parryTimestamps do
-        if (now - state.parryTimestamps[i]) <= SPAM_BURST_WINDOW then
+        local t = state.parryTimestamps[i]
+        if (now - t) <= SPAM_BURST_WINDOW then
             count += 1
             if count >= 2 then
                 return true
@@ -654,8 +682,8 @@ local function fireParryOnce(modeLabel, countAsParryEvent)
         rawset(refs.boxSeq, seqIdx or 4, nextSeq)
         rawset(refs.boxK1, k1Idx or 4, newK1)
         rawset(refs.boxK2, k2Idx or 4, r32)
-        state.lastParryClock = os.clock()
         if countAsParryEvent ~= false then
+            state.lastParryClock = os.clock()
             recordParryEvent()
         end
         syncBir(refs)
@@ -665,27 +693,180 @@ local function fireParryOnce(modeLabel, countAsParryEvent)
     return false
 end
 
-local function runSlashedOfFuryBurst(count)
+local function getCharAttrOrValue(char, names)
+    if not char then
+        return nil
+    end
+    for _, name in ipairs(names) do
+        local attr = char:GetAttribute(name)
+        if attr ~= nil then
+            return attr
+        end
+    end
+    for _, name in ipairs(names) do
+        local child = char:FindFirstChild(name, true)
+        if child and child:IsA("ValueBase") then
+            return child.Value
+        end
+    end
+    return nil
+end
+
+local function computeRemainingFuryCount(curChar, startCount, firedCount, maxCap)
+    local remainingByFired = math.max(0, maxCap - firedCount)
+    if remainingByFired <= 0 then
+        return 0
+    end
+    if startCount ~= nil and curChar then
+        local curCount = tonumber(getCharAttrOrValue(curChar, { "ServerParryCount" }))
+        if curCount ~= nil then
+            local gained = math.max(0, curCount - startCount)
+            if gained >= maxCap then
+                return 0
+            end
+            return math.min(remainingByFired, maxCap - gained)
+        end
+    end
+    return remainingByFired
+end
+
+local function runSlashedOfFuryBurst(customMax)
     if state.destroyed or state.furyBurstRunning then
         return
     end
-    local total = tonumber(count) or FURY_BURST_COUNT
-    if total < 1 then
-        total = 1
+
+    local maxCap = tonumber(customMax) or FURY_MAX_TOTAL_COUNT
+    if maxCap < 1 then
+        maxCap = 1
     end
+    local firstBatch = math.min(FURY_FIRST_BURST, maxCap)
+
     state.furyBurstRunning = true
+    resolveRefs(true)
+
+    local char = localPlayer.Character
+    local startCount = tonumber(getCharAttrOrValue(char, { "ServerParryCount" }))
+    local firedInCycle = 0
+
     task.spawn(function()
-        for i = 1, total do
-            if state.destroyed then
+        for _ = 1, firstBatch do
+            if state.destroyed or not state.autoFury or firedInCycle >= maxCap then
                 break
             end
-            pcall(fireParryOnce, "FURY", false)
-            if FURY_BURST_DELAY and FURY_BURST_DELAY > 0 and i < total then
+            local okFire = pcall(fireParryOnce, "FURY_RUSH_25", false)
+            if not okFire then
+                resolveRefs(true)
+                okFire = pcall(fireParryOnce, "FURY_RUSH_25", false)
+            end
+            if okFire then
+                firedInCycle += 1
+            end
+            if firedInCycle >= maxCap then
+                break
+            end
+            if FURY_BURST_DELAY and FURY_BURST_DELAY > 0 then
                 task.wait(FURY_BURST_DELAY)
             end
         end
+
+        if FURY_SYNC_WAIT and FURY_SYNC_WAIT > 0 then
+            task.wait(FURY_SYNC_WAIT)
+        end
+
+        local safetyGuard = 0
+        while not state.destroyed and state.autoFury and firedInCycle < maxCap and safetyGuard < (maxCap * 2) do
+            safetyGuard += 1
+            local curChar = localPlayer.Character
+            if not curChar then
+                break
+            end
+
+            local remaining = computeRemainingFuryCount(curChar, startCount, firedInCycle, maxCap)
+            if remaining <= 0 then
+                break
+            end
+
+            local okStep = pcall(fireParryOnce, "FURY_STEP_25", false)
+            if okStep then
+                firedInCycle += 1
+            end
+
+            if firedInCycle >= maxCap then
+                break
+            end
+
+            local afterRemaining = computeRemainingFuryCount(localPlayer.Character, startCount, firedInCycle, maxCap)
+            if afterRemaining <= 0 then
+                break
+            end
+
+            if FURY_STEP_DELAY and FURY_STEP_DELAY > 0 then
+                task.wait(FURY_STEP_DELAY)
+            end
+        end
+
         state.furyBurstRunning = false
+        resetParryTracking()
     end)
+end
+
+local function isBallNearlyTouchingMe(myPos, ballPart)
+    if not myPos or not ballPart or ballPart.Parent == nil then
+        return false
+    end
+    local toMe = myPos - ballPart.Position
+    local dist = toMe.Magnitude
+    if dist <= FURY_CATCH_RADIUS then
+        return true
+    end
+    local vel = ballPart.AssemblyLinearVelocity
+    local speed = vel.Magnitude
+    if speed > 1 and dist > 0.01 then
+        local approach = vel.Unit:Dot(toMe.Unit)
+        if approach > 0.25 then
+            local nextDist = dist - (speed * approach * 0.03)
+            return nextDist <= FURY_CATCH_RADIUS
+        end
+    end
+    return false
+end
+
+local function getSlashesOfFuryState(char, myPos, ballPart)
+    local abilityActive = getCharAttrOrValue(char, { "AbilityActive", "SlashesOfFuryActive", "FuryActive" }) == true
+    local furyCatch = getCharAttrOrValue(char, { "FuryCatch", "SlashesOfFuryCatch", "FuryCaught", "CaughtBall" }) == true
+    local serverParryCount = tonumber(getCharAttrOrValue(char, { "ServerParryCount" }))
+
+    if furyCatch then
+        state.furyHoldingForCatch = true
+        return true, true
+    end
+
+    if abilityActive then
+        if state.furyStartParryCount == nil and serverParryCount ~= nil then
+            state.furyStartParryCount = serverParryCount
+        end
+
+        if serverParryCount ~= nil and state.furyStartParryCount ~= nil and serverParryCount > state.furyStartParryCount then
+            return true, true
+        end
+
+        if isBallNearlyTouchingMe(myPos, ballPart) then
+            return true, true
+        end
+
+        return true, false
+    end
+
+    if isBallNearlyTouchingMe(myPos, ballPart) then
+        local ballInst = ballPart.Parent
+        local targetName = ballInst and (ballInst:GetAttribute("target") or ballInst:GetAttribute("Target") or ballPart:GetAttribute("target") or ballPart:GetAttribute("Target"))
+        if targetName == nil or tostring(targetName) == "" or tostring(targetName) == localPlayer.Name then
+            return true, true
+        end
+    end
+
+    state.furyStartParryCount = nil
+    return false, false
 end
 
 local function extractBallPart(inst)
@@ -847,43 +1028,26 @@ local function getNearestEnemyDistance(myPos)
     return minDist
 end
 
-local function computeParryRadius(dist, closingSpeed, speed, accel, ping, isHighDrop, dropSpeed, speedSurge, enemyDist)
-    local clampedPing = math.clamp(ping, 0.005, 0.26)
-    local effectiveSpeed = math.max(closingSpeed, isHighDrop and (dropSpeed * 0.9) or closingSpeed)
+-- คำนวณระยะตีแบบ Realtime จากความเร็วบอลจริง (AssemblyLinearVelocity) และระยะห่างจริง
+local function computeRealtimeParryRadius(dist, closingSpeed, ping, isHighDrop, dropSpeed, speedSurge, enemyDist)
+    local clampedPing = math.clamp(ping, 0.005, 0.22)
+    local liveSpeed = math.max(closingSpeed, isHighDrop and (dropSpeed * 0.85) or closingSpeed)
 
-    local isCloseCombat = (dist <= 22) or (enemyDist <= 22)
-    local baseRadius = isCloseCombat and 10.5 or 8.4
-
-    local speedScaling = math.max(0, effectiveSpeed - 12) * (isCloseCombat and 0.28 or 0.23)
-    local accelScaling = math.max(0, accel) * 0.035
-    local pingScaling = effectiveSpeed * clampedPing * 1.05
-
-    local farFastLead = 0
-    if effectiveSpeed > 34 and dist > 25 then
-        local tti = dist / math.max(effectiveSpeed, 1)
-        if tti <= 0.42 then
-            farFastLead = effectiveSpeed * 0.085
-        end
+    if liveSpeed <= 1.5 and not isHighDrop then
+        return 0
     end
 
-    local closeFastLead = 0
-    if dist <= 18 and effectiveSpeed > 18 then
-        closeFastLead = 3.2 + (effectiveSpeed - 18) * 0.07
-    end
+    local isCloseCombat = (enemyDist <= 22)
+    local baseRadius = isCloseCombat and 7.5 or 6.5
+    local speedFactor = liveSpeed * (isCloseCombat and 0.16 or 0.14)
+    local pingCompensation = liveSpeed * clampedPing * 0.95
+    local surgeAdjust = speedSurge and math.min(6.0, liveSpeed * 0.05) or 0
+    local dropAdjust = isHighDrop and 3.5 or 0
 
-    local dropScaling = isHighDrop and 5.2 or 0
-    local surgeBonus = (speedSurge and dist < 56) and (6.5 + math.max(0, speed - 35) * 0.09) or 0
+    local rawRadius = baseRadius + speedFactor + pingCompensation + surgeAdjust + dropAdjust
+    local maxReachableDist = math.max(11.0, liveSpeed * (0.19 + clampedPing))
 
-    local radius = baseRadius
-        + speedScaling
-        + accelScaling
-        + pingScaling
-        + farFastLead
-        + closeFastLead
-        + dropScaling
-        + surgeBonus
-
-    return math.clamp(radius, 9.0, 105)
+    return math.clamp(math.min(rawRadius, maxReachableDist), 6.5, 48.0)
 end
 
 local function shouldRunAutoSpam(dist, effectiveSpeed, enemyDist, speedSurge)
@@ -896,16 +1060,16 @@ local function shouldRunAutoSpam(dist, effectiveSpeed, enemyDist, speedSurge)
     if dist > SPAM_BALL_RANGE then
         return false
     end
-    if effectiveSpeed < 10 then
+    if effectiveSpeed < 12 then
         return false
     end
     if hasRapidParryExchange() then
         return true
     end
-    if speedSurge and dist <= 28 then
+    if speedSurge and dist <= 22 then
         return true
     end
-    if dist <= 13.5 and effectiveSpeed >= 22 then
+    if dist <= 11.5 and effectiveSpeed >= 24 then
         return true
     end
     return false
@@ -1149,8 +1313,6 @@ local spamGui = nil
 local spamBtn = nil
 local tiGui = nil
 local tiBtn = nil
-local furyGui = nil
-local furyBtn = nil
 local mainFrame = nil
 
 local function setHubVisible(vis)
@@ -1177,18 +1339,6 @@ local function styleToggleButton(btn, tagName, isOn)
         if grad then
             grad.Color = ColorSequence.new(Color3.fromRGB(210, 58, 72), Color3.fromRGB(132, 26, 38))
         end
-    end
-end
-
-local function styleActionButton(btn, labelText)
-    if not btn then
-        return
-    end
-    local grad = btn:FindFirstChildOfClass("UIGradient")
-    btn.Text = labelText
-    btn.BackgroundColor3 = Color3.fromRGB(224, 92, 32)
-    if grad then
-        grad.Color = ColorSequence.new(Color3.fromRGB(245, 118, 42), Color3.fromRGB(168, 46, 22))
     end
 end
 
@@ -1306,45 +1456,12 @@ local function createTiUi()
     styleToggleButton(tiBtn, "TI", state.triggerBotActive)
 end
 
-local function createFuryUi()
-    if furyGui then
-        return
+local function setAutoFuryEnabled(enabled)
+    state.autoFury = (enabled == true)
+    if not state.autoFury then
+        resetFuryCycleState()
+        resetParryTracking()
     end
-    state.furyUiCreated = true
-
-    local sg = Instance.new("ScreenGui")
-    sg.Name = "FurySeparateGui"
-    sg.ResetOnSpawn = false
-    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-    sg.Parent = playerGui
-
-    local btn = Instance.new("TextButton")
-    btn.Name = "FuryActionCard"
-    btn.Size = UDim2.fromOffset(168, 60)
-    btn.Position = UDim2.new(0.5, -84, 0.55, 0)
-    btn.BorderSizePixel = 0
-    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
-    btn.Font = Enum.Font.GothamBold
-    btn.TextSize = 14
-    btn.AutoButtonColor = false
-    btn.ZIndex = 3
-    btn.Parent = sg
-
-    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 12)
-    applyGradient(btn, Color3.fromRGB(245, 118, 42), Color3.fromRGB(168, 46, 22), 90)
-
-    local st = Instance.new("UIStroke", btn)
-    st.Color = Color3.fromRGB(255, 185, 110)
-    st.Transparency = 0.35
-    st.Thickness = 1.5
-
-    attachButtonDragAndClick(btn, function()
-        runSlashedOfFuryBurst(FURY_BURST_COUNT)
-    end)
-
-    furyGui = sg
-    furyBtn = btn
-    styleActionButton(furyBtn, "SLASHED OF FURY (34x)")
 end
 
 local mainGui = Instance.new("ScreenGui")
@@ -1417,11 +1534,11 @@ end
 
 local btnAutoParry = makeMainButton(40)
 local btnAutoSpam = makeMainButton(74)
-local btnAimMode = makeMainButton(108)
-local btnBoostFps = makeMainButton(142)
-local btnOpenSpamUi = makeMainButton(176)
-local btnOpenTiUi = makeMainButton(210)
-local btnOpenFuryUi = makeMainButton(244)
+local btnAutoFury = makeMainButton(108)
+local btnAimMode = makeMainButton(142)
+local btnBoostFps = makeMainButton(176)
+local btnOpenSpamUi = makeMainButton(210)
+local btnOpenTiUi = makeMainButton(244)
 
 local function setButtonGradient(btn, cTop, cBot)
     btn.BackgroundColor3 = cTop
@@ -1446,6 +1563,14 @@ local function refreshUi()
     else
         btnAutoSpam.Text = "Auto Spam (OFF)"
         setButtonGradient(btnAutoSpam, Color3.fromRGB(205, 55, 70), Color3.fromRGB(130, 26, 38))
+    end
+
+    if state.autoFury then
+        btnAutoFury.Text = "Slashes of Fury 25x (ON)"
+        setButtonGradient(btnAutoFury, Color3.fromRGB(40, 192, 108), Color3.fromRGB(22, 128, 68))
+    else
+        btnAutoFury.Text = "Slashes of Fury 25x (OFF)"
+        setButtonGradient(btnAutoFury, Color3.fromRGB(205, 55, 70), Color3.fromRGB(130, 26, 38))
     end
 
     btnAimMode.Text = string.format("Aim / Curve: %s", getAimMode())
@@ -1475,26 +1600,23 @@ local function refreshUi()
         setButtonGradient(btnOpenTiUi, Color3.fromRGB(56, 68, 96), Color3.fromRGB(36, 44, 64))
     end
 
-    if state.furyUiCreated then
-        btnOpenFuryUi.Text = "UI Slashed of Fury: Created"
-        setButtonGradient(btnOpenFuryUi, Color3.fromRGB(66, 135, 245), Color3.fromRGB(38, 84, 178))
-    else
-        btnOpenFuryUi.Text = "Open UI Slashed of Fury"
-        setButtonGradient(btnOpenFuryUi, Color3.fromRGB(56, 68, 96), Color3.fromRGB(36, 44, 64))
-    end
-
     styleToggleButton(spamBtn, "SPAM", state.manualSpamActive)
     styleToggleButton(tiBtn, "TI", state.triggerBotActive)
-    styleActionButton(furyBtn, "SLASHED OF FURY (34x)")
 end
 
 btnAutoParry.MouseButton1Click:Connect(function()
     state.autoParry = not state.autoParry
+    resetParryTracking()
     refreshUi()
 end)
 
 btnAutoSpam.MouseButton1Click:Connect(function()
     state.autoSpam = not state.autoSpam
+    refreshUi()
+end)
+
+btnAutoFury.MouseButton1Click:Connect(function()
+    setAutoFuryEnabled(not state.autoFury)
     refreshUi()
 end)
 
@@ -1521,22 +1643,19 @@ btnOpenTiUi.MouseButton1Click:Connect(function()
     refreshUi()
 end)
 
-btnOpenFuryUi.MouseButton1Click:Connect(function()
-    createFuryUi()
-    refreshUi()
-end)
-
 local clashSpamAcc = 0
 local manualSpamAcc = 0
 local wasTargeted = false
+local wasFuryActiveOrRunning = false
 
 local hbConn = RunService.Heartbeat:Connect(function(dt)
     if state.destroyed then
         return
     end
-    if not state.autoParry and not state.autoSpam and not state.manualSpamActive and not state.triggerBotActive and not state.furyBurstRunning then
+    if not state.autoParry and not state.autoSpam and not state.autoFury and not state.manualSpamActive and not state.triggerBotActive and not state.furyBurstRunning and not state.furyHoldingForCatch then
         clashSpamAcc = 0
         manualSpamAcc = 0
+        wasFuryActiveOrRunning = false
         return
     end
 
@@ -1557,23 +1676,70 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
     if not myHrp then
         clashSpamAcc = 0
         wasTargeted = false
-        state.parriedThisTurn = false
-        state.triggeredThisTurn = false
-        state.lastApproachSpeed = 0
-        state.lastVelMag = 0
-        state.lastDist = math.huge
-        state.lastMyPos = nil
+        wasFuryActiveOrRunning = false
+        resetFuryCycleState()
+        resetParryTracking()
         return
     end
 
     local myPos = myHrp.Position
-    local myWalkSpeed = 0
-    if state.lastMyPos and dt > 0 then
-        myWalkSpeed = (myPos - state.lastMyPos).Magnitude / dt
-    end
-    state.lastMyPos = myPos
-
     local ballInst, ballPart = getRealBall(myPos)
+
+    local furyBusyNow = false
+    if state.autoFury then
+        local abilityActive, furyCatch = getSlashesOfFuryState(localPlayer.Character, myPos, ballPart)
+
+        if furyCatch then
+            if not state.lastFuryCatch then
+                state.furyFiredThisCatch = false
+            end
+            state.lastFuryCatch = true
+            state.lastFuryActive = true
+            state.furyHoldingForCatch = true
+            clashSpamAcc = 0
+            furyBusyNow = true
+            wasFuryActiveOrRunning = true
+
+            if not state.furyFiredThisCatch and not state.furyBurstRunning then
+                state.furyFiredThisCatch = true
+                runSlashedOfFuryBurst(FURY_MAX_TOTAL_COUNT)
+            end
+        else
+            state.lastFuryCatch = false
+        end
+
+        if abilityActive then
+            if not state.lastFuryActive then
+                state.furyFiredThisCatch = false
+            end
+            state.lastFuryActive = true
+            state.furyHoldingForCatch = true
+            clashSpamAcc = 0
+            furyBusyNow = true
+            wasFuryActiveOrRunning = true
+        else
+            resetFuryCycleState()
+        end
+    else
+        resetFuryCycleState()
+    end
+
+    if state.furyBurstRunning then
+        furyBusyNow = true
+        wasFuryActiveOrRunning = true
+    end
+
+    if furyBusyNow then
+        return
+    end
+
+    if wasFuryActiveOrRunning then
+        wasFuryActiveOrRunning = false
+        wasTargeted = false
+        clashSpamAcc = 0
+        resetParryTracking()
+    end
+
     if not ballPart then
         clashSpamAcc = 0
         wasTargeted = false
@@ -1582,22 +1748,39 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.lastApproachSpeed = 0
         state.lastVelMag = 0
         state.lastDist = math.huge
+        state.lastBallPos = nil
         state.lastBallRef = nil
         return
     end
 
     if state.lastBallRef ~= ballPart then
         state.lastBallRef = ballPart
+        wasTargeted = false
         state.parriedThisTurn = false
         state.triggeredThisTurn = false
         state.lastApproachSpeed = 0
         state.lastVelMag = 0
         state.lastDist = math.huge
+        state.lastBallPos = ballPart.Position
     end
 
     local ballPos = ballPart.Position
     local vel = ballPart.AssemblyLinearVelocity
     local speed = vel.Magnitude
+
+    -- เสริมความแม่นยำความเร็วสดจากระยะขยับจริงต่อเฟรม หาก AssemblyLinearVelocity ต่ำผิดปกติ
+    if dt > 0 and state.lastBallPos then
+        local movedDelta = (ballPos - state.lastBallPos).Magnitude / dt
+        if speed < 2.0 and movedDelta > speed then
+            local dirStep = (ballPos - state.lastBallPos)
+            if dirStep.Magnitude > 0.0001 then
+                vel = dirStep.Unit * movedDelta
+                speed = movedDelta
+            end
+        end
+    end
+    state.lastBallPos = ballPos
+
     local toMe = myPos - ballPos
     local dist = toMe.Magnitude
 
@@ -1621,24 +1804,23 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         state.lastDist = dist
     end
 
-    local ballApproachSpeed = 0
-    if dist > 0.001 and speed > 0.1 then
-        ballApproachSpeed = math.max(0, vel:Dot(toMe.Unit))
+    local approachSpeed = 0
+    if dist > 0.001 and speed > 0.05 then
+        approachSpeed = math.max(0, vel:Dot(toMe.Unit))
     end
 
-    local closingSpeed = ballApproachSpeed + (myWalkSpeed * 0.65)
     local dropSpeed = math.max(0, -vel.Y)
-    local isHighDrop = (ballPos.Y > myPos.Y + 7) and (vel.Y < -6) and (dist < 52)
-    local effectiveSpeed = math.max(closingSpeed, isHighDrop and (dropSpeed * 0.9) or closingSpeed)
+    local isHighDrop = (ballPos.Y > myPos.Y + 7) and (vel.Y < -6) and (dist < 42)
+    local realtimeSpeed = math.max(approachSpeed, isHighDrop and (dropSpeed * 0.85) or approachSpeed)
 
-    local speedSurge = (effectiveSpeed > state.lastApproachSpeed * 1.28 + 10)
-        or (speed > state.lastVelMag * 1.32 + 12)
+    local speedSurge = (state.lastApproachSpeed > 4 and realtimeSpeed > state.lastApproachSpeed * 1.45 + 14)
+        or (state.lastVelMag > 4 and speed > state.lastVelMag * 1.5 + 16)
 
-    if state.parriedThisTurn and speedSurge and dist < 46 then
+    if state.parriedThisTurn and speedSurge and dist < 24 then
         state.parriedThisTurn = false
     end
 
-    if state.triggerBotActive and not state.triggeredThisTurn and (effectiveSpeed > 6.5 or speed > 14) then
+    if state.triggerBotActive and not state.triggeredThisTurn and (realtimeSpeed > 6.5 or speed > 14) then
         if (os.clock() - state.lastTriggerClock) >= 0.032 then
             local fired = pcall(fireParryOnce, "TI", true)
             if fired then
@@ -1649,11 +1831,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         end
     end
 
-    local accel = 0
-    if dt > 0 and state.lastApproachSpeed > 0 then
-        accel = (effectiveSpeed - state.lastApproachSpeed) / dt
-    end
-    state.lastApproachSpeed = effectiveSpeed
+    state.lastApproachSpeed = realtimeSpeed
     state.lastVelMag = speed
     state.lastDist = dist
 
@@ -1663,11 +1841,9 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
     end)
 
     local enemyDist = getNearestEnemyDistance(myPos)
-    local dynamicRadius = computeParryRadius(
+    local dynamicRadius = computeRealtimeParryRadius(
         dist,
-        effectiveSpeed,
-        speed,
-        accel,
+        realtimeSpeed,
         ping,
         isHighDrop,
         dropSpeed,
@@ -1675,7 +1851,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         enemyDist
     )
 
-    if shouldRunAutoSpam(dist, effectiveSpeed, enemyDist, speedSurge) then
+    if shouldRunAutoSpam(dist, realtimeSpeed, enemyDist, speedSurge) then
         clashSpamAcc += dt
         if clashSpamAcc >= SPAM_INTERVAL then
             clashSpamAcc -= SPAM_INTERVAL
@@ -1689,12 +1865,12 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         clashSpamAcc = 0
     end
 
-    if state.autoParry and not state.parriedThisTurn and (effectiveSpeed > 2.5 or isHighDrop) then
-        local pingLead = math.clamp(ping * 0.95, 0.005, 0.25)
-        local predictedDist = math.max(0, dist - (effectiveSpeed * pingLead))
-        local dropTrigger = isHighDrop and (dist <= math.max(dynamicRadius, 20))
+    if state.autoParry and not state.parriedThisTurn and dynamicRadius > 0 and (realtimeSpeed > 2.5 or isHighDrop) then
+        local pingLead = math.clamp(ping * 0.85, 0.005, 0.20)
+        local predictedDist = math.max(0, dist - (realtimeSpeed * pingLead))
+        local dropTrigger = isHighDrop and (dist <= math.max(dynamicRadius, 14))
 
-        if dist <= dynamicRadius or predictedDist <= (dynamicRadius * 0.96) or dropTrigger then
+        if dist <= dynamicRadius or predictedDist <= (dynamicRadius * 0.92) or dropTrigger then
             local cooldownPassed = (os.clock() - state.lastParryClock) >= PARRY_COOLDOWN
             if cooldownPassed then
                 local fired = pcall(fireParryOnce, "PARRY", true)
@@ -1713,9 +1889,11 @@ local function destroyAll()
     state.destroyed = true
     state.autoParry = false
     state.autoSpam = false
+    state.autoFury = false
     state.manualSpamActive = false
     state.triggerBotActive = false
     state.furyBurstRunning = false
+    resetFuryCycleState()
     if state.boostFps then
         applyBoostFps(false)
     end
@@ -1735,9 +1913,6 @@ local function destroyAll()
     if tiGui then
         tiGui:Destroy()
     end
-    if furyGui then
-        furyGui:Destroy()
-    end
     if rawget(env, "AutoParryHub") == api then
         rawset(env, "AutoParryHub", nil)
     end
@@ -1746,10 +1921,15 @@ end
 api = {
     SetAutoParry = function(v)
         state.autoParry = (v == true)
+        resetParryTracking()
         refreshUi()
     end,
     SetAutoSpam = function(v)
         state.autoSpam = (v == true)
+        refreshUi()
+    end,
+    SetAutoFury = function(v)
+        setAutoFuryEnabled(v)
         refreshUi()
     end,
     SetAimMode = function(modeName)
@@ -1774,10 +1954,6 @@ api = {
     end,
     OpenTiUi = function()
         createTiUi()
-        refreshUi()
-    end,
-    OpenFuryUi = function()
-        createFuryUi()
         refreshUi()
     end,
     TriggerSlashedOfFury = function(count)
