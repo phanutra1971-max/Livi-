@@ -24,15 +24,17 @@ local playerGui = localPlayer:WaitForChild("PlayerGui")
 local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
 local SPAM_INTERVAL = 0
-local FURY_FIRST_BURST = 24
+local FURY_FIRST_BURST = 30
 local FURY_MAX_TOTAL_COUNT = 35
-local FURY_BURST_DELAY = 0.01
-local FURY_SYNC_WAIT = 0.1
-local FURY_STEP_DELAY = 0.1
-local FURY_CATCH_RADIUS = 3
-local PARRY_COOLDOWN = 0.05
+local FURY_BURST_DELAY = 0.010
+local FURY_SYNC_WAIT = 0.07
+local FURY_STEP_DELAY = 0.07
+local FURY_CATCH_RADIUS = 2
+local FURY_SKILL_COOLDOWN = 1
+local FURY_REMOTE_NAME = "RE/3150c835f17b9fc8c60fcdee3851cc9c68e33f6b2320c5f9e36eddb29dc7b764"
+local PARRY_COOLDOWN = 0.04
 local SPAM_BURST_WINDOW = 0.125
-local SPAM_ENEMY_RANGE = 32
+local SPAM_ENEMY_RANGE = 35
 local SPAM_BALL_RANGE = 50
 
 local AIM_MODES = { "Camera", "Straight", "Up", "Back", "Left", "Right", "Random" }
@@ -51,6 +53,10 @@ local state = {
     lastFuryCatch = false,
     lastFuryActive = false,
     furyStartParryCount = nil,
+    furySkillTriggeredThisTurn = false,
+    lastFurySkillClock = 0,
+    cachedFuryRemote = nil,
+    lastFuryRemoteScan = 0,
     manualSpamActive = false,
     triggerBotActive = false,
     hubVisible = true,
@@ -91,6 +97,70 @@ local function resetFuryCycleState()
     state.lastFuryCatch = false
     state.lastFuryActive = false
     state.furyStartParryCount = nil
+    state.furySkillTriggeredThisTurn = false
+end
+
+local function getFurySkillRemote(force)
+    if not force and state.cachedFuryRemote and state.cachedFuryRemote.Parent ~= nil then
+        return state.cachedFuryRemote
+    end
+
+    local now = os.clock()
+    if not force and (now - state.lastFuryRemoteScan) < 1.5 then
+        return state.cachedFuryRemote
+    end
+    state.lastFuryRemoteScan = now
+
+    local okDirect, directRemote = pcall(function()
+        return ReplicatedStorage:WaitForChild("Packages", 1)
+            :WaitForChild("_Index", 1)
+            :WaitForChild("sleitnick_net@0.1.0", 1)
+            :WaitForChild("net", 1)
+            :FindFirstChild(FURY_REMOTE_NAME)
+    end)
+    if okDirect and directRemote then
+        state.cachedFuryRemote = directRemote
+        return directRemote
+    end
+
+    local okSearch, found = pcall(function()
+        for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
+            if obj.Name == FURY_REMOTE_NAME then
+                return obj
+            end
+        end
+        return nil
+    end)
+    if okSearch and found then
+        state.cachedFuryRemote = found
+        return found
+    end
+
+    return nil
+end
+
+local function fireSlashesOfFurySkill()
+    if state.destroyed or not state.autoFury then
+        return false
+    end
+    local now = os.clock()
+    if (now - state.lastFurySkillClock) < FURY_SKILL_COOLDOWN then
+        return false
+    end
+
+    local remote = getFurySkillRemote(false) or getFurySkillRemote(true)
+    if not remote then
+        return false
+    end
+
+    local ok = pcall(function()
+        remote:FireServer()
+    end)
+    if ok then
+        state.lastFurySkillClock = now
+        return true
+    end
+    return false
 end
 
 local function recordParryEvent()
@@ -1028,7 +1098,6 @@ local function getNearestEnemyDistance(myPos)
     return minDist
 end
 
--- คำนวณระยะตีแบบ Realtime จากความเร็วบอลจริง (AssemblyLinearVelocity) และระยะห่างจริง
 local function computeRealtimeParryRadius(dist, closingSpeed, ping, isHighDrop, dropSpeed, speedSurge, enemyDist)
     local clampedPing = math.clamp(ping, 0.005, 0.22)
     local liveSpeed = math.max(closingSpeed, isHighDrop and (dropSpeed * 0.85) or closingSpeed)
@@ -1458,7 +1527,9 @@ end
 
 local function setAutoFuryEnabled(enabled)
     state.autoFury = (enabled == true)
-    if not state.autoFury then
+    if state.autoFury then
+        getFurySkillRemote(true)
+    else
         resetFuryCycleState()
         resetParryTracking()
     end
@@ -1685,6 +1756,96 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
     local myPos = myHrp.Position
     local ballInst, ballPart = getRealBall(myPos)
 
+    if not ballPart then
+        clashSpamAcc = 0
+        wasTargeted = false
+        state.furySkillTriggeredThisTurn = false
+        state.parriedThisTurn = false
+        state.triggeredThisTurn = false
+        state.lastApproachSpeed = 0
+        state.lastVelMag = 0
+        state.lastDist = math.huge
+        state.lastBallPos = nil
+        state.lastBallRef = nil
+
+        if state.furyBurstRunning then
+            return
+        end
+        if wasFuryActiveOrRunning then
+            wasFuryActiveOrRunning = false
+            resetParryTracking()
+        end
+        return
+    end
+
+    if state.lastBallRef ~= ballPart then
+        state.lastBallRef = ballPart
+        wasTargeted = false
+        state.furySkillTriggeredThisTurn = false
+        state.parriedThisTurn = false
+        state.triggeredThisTurn = false
+        state.lastApproachSpeed = 0
+        state.lastVelMag = 0
+        state.lastDist = math.huge
+        state.lastBallPos = ballPart.Position
+    end
+
+    local ballPos = ballPart.Position
+    local vel = ballPart.AssemblyLinearVelocity
+    local speed = vel.Magnitude
+
+    if dt > 0 and state.lastBallPos then
+        local movedDelta = (ballPos - state.lastBallPos).Magnitude / dt
+        if speed < 2.0 and movedDelta > speed then
+            local dirStep = (ballPos - state.lastBallPos)
+            if dirStep.Magnitude > 0.0001 then
+                vel = dirStep.Unit * movedDelta
+                speed = movedDelta
+            end
+        end
+    end
+    state.lastBallPos = ballPos
+
+    local toMe = myPos - ballPos
+    local dist = toMe.Magnitude
+
+    local targeted = isTargetingMe(ballInst, ballPart, ballPos, vel, myPos)
+    if not targeted then
+        clashSpamAcc = 0
+        wasTargeted = false
+        state.furySkillTriggeredThisTurn = false
+        state.parriedThisTurn = false
+        state.triggeredThisTurn = false
+        state.lastApproachSpeed = 0
+        state.lastVelMag = speed
+        state.lastDist = dist
+
+        if state.furyBurstRunning then
+            return
+        end
+        if wasFuryActiveOrRunning then
+            wasFuryActiveOrRunning = false
+            resetParryTracking()
+        end
+        return
+    end
+
+    if not wasTargeted then
+        wasTargeted = true
+        state.furySkillTriggeredThisTurn = false
+        state.parriedThisTurn = false
+        state.triggeredThisTurn = false
+        state.lastApproachSpeed = 0
+        state.lastDist = dist
+    end
+
+    -- Auto Skill: เมื่อบอลเล็งเราไม่ว่าจะอยู่ตรงไหน ให้กดใช้สกิล Slashes of Fury ทันที
+    if state.autoFury and not state.furySkillTriggeredThisTurn then
+        if fireSlashesOfFurySkill() then
+            state.furySkillTriggeredThisTurn = true
+        end
+    end
+
     local furyBusyNow = false
     if state.autoFury then
         local abilityActive, furyCatch = getSlashesOfFuryState(localPlayer.Character, myPos, ballPart)
@@ -1738,70 +1899,6 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         wasTargeted = false
         clashSpamAcc = 0
         resetParryTracking()
-    end
-
-    if not ballPart then
-        clashSpamAcc = 0
-        wasTargeted = false
-        state.parriedThisTurn = false
-        state.triggeredThisTurn = false
-        state.lastApproachSpeed = 0
-        state.lastVelMag = 0
-        state.lastDist = math.huge
-        state.lastBallPos = nil
-        state.lastBallRef = nil
-        return
-    end
-
-    if state.lastBallRef ~= ballPart then
-        state.lastBallRef = ballPart
-        wasTargeted = false
-        state.parriedThisTurn = false
-        state.triggeredThisTurn = false
-        state.lastApproachSpeed = 0
-        state.lastVelMag = 0
-        state.lastDist = math.huge
-        state.lastBallPos = ballPart.Position
-    end
-
-    local ballPos = ballPart.Position
-    local vel = ballPart.AssemblyLinearVelocity
-    local speed = vel.Magnitude
-
-    -- เสริมความแม่นยำความเร็วสดจากระยะขยับจริงต่อเฟรม หาก AssemblyLinearVelocity ต่ำผิดปกติ
-    if dt > 0 and state.lastBallPos then
-        local movedDelta = (ballPos - state.lastBallPos).Magnitude / dt
-        if speed < 2.0 and movedDelta > speed then
-            local dirStep = (ballPos - state.lastBallPos)
-            if dirStep.Magnitude > 0.0001 then
-                vel = dirStep.Unit * movedDelta
-                speed = movedDelta
-            end
-        end
-    end
-    state.lastBallPos = ballPos
-
-    local toMe = myPos - ballPos
-    local dist = toMe.Magnitude
-
-    local targeted = isTargetingMe(ballInst, ballPart, ballPos, vel, myPos)
-    if not targeted then
-        clashSpamAcc = 0
-        wasTargeted = false
-        state.parriedThisTurn = false
-        state.triggeredThisTurn = false
-        state.lastApproachSpeed = 0
-        state.lastVelMag = speed
-        state.lastDist = dist
-        return
-    end
-
-    if not wasTargeted then
-        wasTargeted = true
-        state.parriedThisTurn = false
-        state.triggeredThisTurn = false
-        state.lastApproachSpeed = 0
-        state.lastDist = dist
     end
 
     local approachSpeed = 0
