@@ -17,6 +17,7 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
 local Lighting = game:GetService("Lighting")
+local Stats = game:GetService("Stats")
 
 local localPlayer = Players.LocalPlayer
 local playerGui = localPlayer:WaitForChild("PlayerGui")
@@ -24,13 +25,14 @@ local playerGui = localPlayer:WaitForChild("PlayerGui")
 local DEFAULT_TOKEN = "OK"
 local DEFAULT_DURATION = 0.5
 local SPAM_INTERVAL = 0
-local FURY_FIRST_BURST = 30
+local FURY_FIRST_BURST = 34
 local FURY_MAX_TOTAL_COUNT = 35
 local FURY_BURST_DELAY = 0.012
 local FURY_SYNC_WAIT = 0.1
 local FURY_STEP_DELAY = 0.1
 local FURY_CATCH_RADIUS = 2
 local PARRY_COOLDOWN = 0.04
+local PARRY_ACCURACY = 1.0 -- ปรับเพิ่ม/ลดความไวระยะตีตามความเร็วบอล (สไตล์ระบบเดิม)
 local SPAM_BURST_WINDOW = 0.125
 local SPAM_ENEMY_RANGE = 35
 local SPAM_BALL_RANGE = 50
@@ -870,6 +872,9 @@ local function getSlashesOfFuryState(char, myPos, ballPart)
 end
 
 local function extractBallPart(inst)
+    if not inst then
+        return nil
+    end
     if inst:IsA("BasePart") then
         return inst
     elseif inst:IsA("Model") then
@@ -914,6 +919,32 @@ local function getRealBall(myPos)
 
     if bestFolderPart then
         return bestFolderInst, bestFolderPart
+    end
+
+    -- รองรับ TrainingBalls แบบระบบเดิมเมื่ออยู่นอกรอบปกติ
+    local trainingFolder = Workspace:FindFirstChild("TrainingBalls")
+    if trainingFolder then
+        local tChildren = trainingFolder:GetChildren()
+        for i = 1, #tChildren do
+            local inst = tChildren[i]
+            local part = extractBallPart(inst)
+            if part and not part.Anchored then
+                local realAttr = inst:GetAttribute("realBall")
+                if realAttr == nil then
+                    realAttr = part:GetAttribute("realBall")
+                end
+                local dist = myPos and (part.Position - myPos).Magnitude or 0
+                local score = dist - (realAttr == true and 1000 or 0)
+                if score < bestFolderScore then
+                    bestFolderScore = score
+                    bestFolderInst = inst
+                    bestFolderPart = part
+                end
+            end
+        end
+        if bestFolderPart then
+            return bestFolderInst, bestFolderPart
+        end
     end
 
     if state.cachedFallbackBallPart and state.cachedFallbackBallPart.Parent ~= nil and not state.cachedFallbackBallPart.Anchored then
@@ -1028,26 +1059,38 @@ local function getNearestEnemyDistance(myPos)
     return minDist
 end
 
--- คำนวณระยะตีแบบ Realtime จากความเร็วบอลจริง (AssemblyLinearVelocity) และระยะห่างจริง
-local function computeRealtimeParryRadius(dist, closingSpeed, ping, isHighDrop, dropSpeed, speedSurge, enemyDist)
-    local clampedPing = math.clamp(ping, 0.005, 0.22)
-    local liveSpeed = math.max(closingSpeed, isHighDrop and (dropSpeed * 0.85) or closingSpeed)
+local function getLegacyPingMs()
+    local ok, v = pcall(function()
+        return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+    end)
+    if ok and tonumber(v) then
+        return math.max(0, tonumber(v))
+    end
+    local pingSec = 0.05
+    pcall(function()
+        pingSec = localPlayer:GetNetworkPing()
+    end)
+    return math.max(0, (tonumber(pingSec) or 0.05) * 1000)
+end
 
+-- ระบบคำนวณระยะตีอิงตามสูตรของระบบเดิม (Ping + ความเร็วบอล + Accuracy)
+local function computeLegacyParryRadius(speed, pingMs, isHighDrop, dropSpeed, enemyDist)
+    local liveSpeed = math.max(speed, isHighDrop and (dropSpeed * 0.9) or speed)
     if liveSpeed <= 1.5 and not isHighDrop then
         return 0
     end
 
-    local isCloseCombat = (enemyDist <= 22)
-    local baseRadius = isCloseCombat and 7.5 or 6.5
-    local speedFactor = liveSpeed * (isCloseCombat and 0.16 or 0.14)
-    local pingCompensation = liveSpeed * clampedPing * 0.95
-    local surgeAdjust = speedSurge and math.min(6.0, liveSpeed * 0.05) or 0
-    local dropAdjust = isHighDrop and 3.5 or 0
+    local baseDiv = 2.4 + math.min(math.max(liveSpeed - 2.4, 0), 650) * 0.002 * PARRY_ACCURACY
+    local legacyRadius = (pingMs / 10) + math.max(liveSpeed / math.max(baseDiv, 0.1), 2.4)
 
-    local rawRadius = baseRadius + speedFactor + pingCompensation + surgeAdjust + dropAdjust
-    local maxReachableDist = math.max(11.0, liveSpeed * (0.19 + clampedPing))
+    if enemyDist <= 22 then
+        legacyRadius += 2.5
+    end
+    if isHighDrop then
+        legacyRadius += 3.5
+    end
 
-    return math.clamp(math.min(rawRadius, maxReachableDist), 6.5, 48.0)
+    return math.clamp(legacyRadius, 8.0, 65.0)
 end
 
 local function shouldRunAutoSpam(dist, effectiveSpeed, enemyDist, speedSurge)
@@ -1768,7 +1811,6 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
     local vel = ballPart.AssemblyLinearVelocity
     local speed = vel.Magnitude
 
-    -- เสริมความแม่นยำความเร็วสดจากระยะขยับจริงต่อเฟรม หาก AssemblyLinearVelocity ต่ำผิดปกติ
     if dt > 0 and state.lastBallPos then
         local movedDelta = (ballPos - state.lastBallPos).Magnitude / dt
         if speed < 2.0 and movedDelta > speed then
@@ -1835,19 +1877,14 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
     state.lastVelMag = speed
     state.lastDist = dist
 
-    local ping = 0.05
-    pcall(function()
-        ping = localPlayer:GetNetworkPing()
-    end)
-
+    local pingMs = getLegacyPingMs()
+    local pingSec = math.clamp(pingMs / 1000, 0.005, 0.22)
     local enemyDist = getNearestEnemyDistance(myPos)
-    local dynamicRadius = computeRealtimeParryRadius(
-        dist,
-        realtimeSpeed,
-        ping,
+    local legacyRadius = computeLegacyParryRadius(
+        math.max(speed, realtimeSpeed),
+        pingMs,
         isHighDrop,
         dropSpeed,
-        speedSurge,
         enemyDist
     )
 
@@ -1865,12 +1902,12 @@ local hbConn = RunService.Heartbeat:Connect(function(dt)
         clashSpamAcc = 0
     end
 
-    if state.autoParry and not state.parriedThisTurn and dynamicRadius > 0 and (realtimeSpeed > 2.5 or isHighDrop) then
-        local pingLead = math.clamp(ping * 0.85, 0.005, 0.20)
+    if state.autoParry and not state.parriedThisTurn and legacyRadius > 0 and (speed > 2.5 or isHighDrop) then
+        local pingLead = math.clamp(pingSec * 0.85, 0.005, 0.20)
         local predictedDist = math.max(0, dist - (realtimeSpeed * pingLead))
-        local dropTrigger = isHighDrop and (dist <= math.max(dynamicRadius, 14))
+        local dropTrigger = isHighDrop and (dist <= math.max(legacyRadius, 14))
 
-        if dist <= dynamicRadius or predictedDist <= (dynamicRadius * 0.92) or dropTrigger then
+        if dist <= legacyRadius or predictedDist <= (legacyRadius * 0.92) or dropTrigger then
             local cooldownPassed = (os.clock() - state.lastParryClock) >= PARRY_COOLDOWN
             if cooldownPassed then
                 local fired = pcall(fireParryOnce, "PARRY", true)
