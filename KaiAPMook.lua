@@ -19,9 +19,9 @@ local ParryConfig = {
 	AutoCurveEnabled = true,
 	TrainingFallbackKeypress = false,
 	TrainingPerBallCooldown = 0,
-	TrainingGlobalCooldown = 0.001,
+	TrainingGlobalCooldown = 0,
 	ParryMode = "Remote",             -- "Remote" | "Keypress" | "Both"
-	Accuracy = 20,                    -- 1 - 100 (แบบ EAGLE)
+	Accuracy = 10,                    -- 1 - 100 (แบบ EAGLE)
 	BlockKey = Enum.KeyCode.F,
 	ParryMinInterval = 0,
 
@@ -1405,6 +1405,140 @@ local function startSelfFuryBarrage35()
 
 		State.selfFuryBarrageActive = false
 	end)
+-- ============================================================
+-- IMPROVED SELF SLASHES OF FURY (แม่นยำและหยุดไวเมื่อสกิลหมด)
+-- ============================================================
+local function stopSelfFuryState()
+	State.slashesoffuryActive = false
+	State.selfFuryContactTriggered = false
+	State.selfFuryBarrageActive = false
+end
+
+local function hasSlashesOfFuryEquipped(char)
+	if not char then return false end
+	if isSlashesOfFury(LocalPlayer, char) then
+		return true
+	end
+	local abilities = char:FindFirstChild("Abilities")
+	if abilities then
+		for _, child in ipairs(abilities:GetChildren()) do
+			local nameLower = tostring(child.Name):lower()
+			if nameLower:find("slashes of fury", 1, true)
+				or nameLower:find("slashes_of_fury", 1, true)
+				or nameLower:find("slashesoffury", 1, true)
+			then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function isSelfFuryStillActive()
+	if not ParryConfig.Enabled or not ParryConfig.SelfFuryAutoHitEnabled then
+		return false
+	end
+	if not State.slashesoffuryActive then
+		return false
+	end
+
+	local char = LocalPlayer.Character
+	local root = getCharacterRoot(char)
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not char or not char.Parent or not root or not hum or hum.Health <= 0 then
+		return false
+	end
+
+	-- ถ้า AbilityActive ถูกตั้งเป็น false ชัดเจน แปลว่าสกิลจบแล้ว
+	if char:GetAttribute("AbilityActive") == false then
+		return false
+	end
+
+	-- หากสกิลไม่อยู่ในตัวละครแล้ว ให้หยุดทันทีกันกดวืด
+	if not hasSlashesOfFuryEquipped(char) then
+		return false
+	end
+
+	return true
+end
+
+local function hasAnyBallNearby(root, maxRadius)
+	if not root then return false end
+	local balls = getAllRealBalls()
+	local tBall = findTrainingBall()
+	if tBall then
+		table.insert(balls, tBall)
+	end
+
+	for _, ball in ipairs(balls) do
+		if ball and ball.Parent then
+			local _, speed = getBallVelocityAndSpeed(ball)
+			local dist = (root.Position - ball.Position).Magnitude
+			-- เผื่อระยะตามความเร็วบอลเล็กน้อย เพื่อไม่ตีลมตอนบอลอยู่ไกลเกินไป
+			local dynamicRadius = math.max(maxRadius, math.min(speed * 0.08, maxRadius + 14))
+			if dist <= dynamicRadius then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function startSelfFuryBarrage35()
+	if State.selfFuryBarrageActive or State.selfFuryContactTriggered then
+		return
+	end
+	if not isSelfFuryStillActive() then
+		stopSelfFuryState()
+		return
+	end
+
+	State.selfFuryContactTriggered = true
+	State.selfFuryBarrageActive = true
+
+	task.spawn(function()
+		local totalHits = math.max(1, math.floor(tonumber(ParryConfig.SelfFuryTotalHits) or 35))
+		local interval = math.max(0.01, tonumber(ParryConfig.SelfFuryInterval) or 0.05)
+		local contactRadius = tonumber(ParryConfig.SelfFuryContactRadius) or 5
+
+		for i = 1, totalHits do
+			if not isSelfFuryStillActive() then
+				break
+			end
+
+			local char = LocalPlayer.Character
+			local root = getCharacterRoot(char)
+			if not root then
+				break
+			end
+
+			-- ยิงเฉพาะเมื่อสกิลยังแอคทีฟและยังมีบอลอยู่ในระยะปะทะ
+			if hasAnyBallNearby(root, contactRadius + 4) then
+				pcall(fireParryAction, computeCurveCFrame(0), 0)
+			end
+
+			if i < totalHits then
+				local elapsed = 0
+				while elapsed < interval do
+					if not isSelfFuryStillActive() then
+						break
+					end
+					local step = math.min(0.005, interval - elapsed)
+					task.wait(step)
+					elapsed += step
+				end
+
+				if not isSelfFuryStillActive() then
+					break
+				end
+			end
+		end
+
+		State.selfFuryBarrageActive = false
+		if not isSelfFuryStillActive() then
+			stopSelfFuryState()
+		end
+	end)
 end
 
 local function checkSelfFuryBallContact(root)
@@ -1418,7 +1552,7 @@ local function checkSelfFuryBallContact(root)
 		return
 	end
 
-	local contactRadius = tonumber(ParryConfig.SelfFuryContactRadius) or 11.5
+	local contactRadius = tonumber(ParryConfig.SelfFuryContactRadius) or 5
 	local balls = getAllRealBalls()
 	local tBall = findTrainingBall()
 	if tBall then
@@ -1435,6 +1569,7 @@ local function checkSelfFuryBallContact(root)
 		end
 	end
 end
+
 
 -- ============================================================
 -- EAGLE AUTO PARRY EXECUTION (BALLS + TRAINING)
