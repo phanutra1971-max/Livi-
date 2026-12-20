@@ -1,1453 +1,1761 @@
-local function GetChar() return LocalPlayer.Character end
-local function GetHRP(c) return c and (c.PrimaryPart or c:FindFirstChild("HumanoidRootPart")) end
-local function GetHum(c) return c and c:FindFirstChildOfClass("Humanoid") end
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local Stats = game:GetService("Stats")
+local Workspace = game:GetService("Workspace")
+local CoreGui = game:GetService("CoreGui")
 
-local function GetPing()
-	local ok, v = pcall(function()
-		return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
-	end)
-	if ok and type(v) == "number" and v > 0 then
-		return math.clamp(v, 1, 999)
-	end
-	local okNet, netPing = pcall(function()
-		return LocalPlayer:GetNetworkPing() * 1000
-	end)
-	if okNet and type(netPing) == "number" and netPing > 0 then
-		return math.clamp(netPing, 1, 999)
-	end
-	return 35
-end
+local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
+local isMobile = UserInputService.TouchEnabled and not UserInputService.MouseEnabled
 
--- คำนวณระยะวง Stall ตามความเร็วบอลและปิง
-local function GetStallCircleRadius(speed, ping_ms, playingSide)
-	local pingBuf = math.clamp((ping_ms or 35) * 0.032, 0.8, 5.0)
-	local sideBonus = playingSide and 1.5 or 2.5
-	local radius = (Cfg.StallMinRadius or 15.0)
-		+ sideBonus
-		+ math.max(speed or 0, 0) * (Cfg.StallSpeedFactor or 0.028)
-		+ pingBuf
-	return math.clamp(radius, Cfg.StallMinRadius or 15.0, Cfg.StallMaxRadius or 34.0)
-end
+-- ============================================================
+-- CONFIG: NO-TURN AUTO PARRY + LOBBY-LOCKED REMOTE + TTI ENGINE
+-- ============================================================
+local ParryConfig = {
+	-- รูปพื้นหลังปุ่ม (ใส่ rbxassetid://... หรือลิงก์รูปเองได้เลย)
+	BackgroundImageUrl = "https://i.postimg.cc/nhLzvzQJ/Screenshot-20261219-131743.jpg",
+	BackgroundImageTransparency = 0.45,
+	BackgroundScaleType = Enum.ScaleType.Crop,
 
--- คำนวณระยะตีในโหมด Training ให้สอดคล้องกับความเร็วบอลและปิง
-local function GetTrainingHitZone(speed, ping_ms)
-	local safeSpeed = math.max(speed or 0, 0)
-	local baseZone = Cfg.TrainingBaseDist or 8.5
-	local speedComp = safeSpeed * 0.032
-	local pingComp = math.clamp((ping_ms or 35) * 0.035, 0.4, 4.5)
-	local zone = baseZone + speedComp + pingComp
-	return math.clamp(zone, baseZone, Cfg.TrainingMaxZone or 16.5)
-end
+	Enabled = true,
+	AutoCurveEnabled = true,
+	TrainingFallbackKeypress = true,
+	TrainingCooldown = 0.015,
+	ParryMode = "Remote",             -- "Remote" | "Keypress" | "Both"
+	Accuracy = 72,                    -- 1 - 100
+	BlockKey = Enum.KeyCode.F,
+	ParryMinInterval = 0.0012,
 
--- ปรับโปรไฟล์ความเร็วบอลและระยะดักตามฝั่ง (Playing vs Waiting/Training)
-local function GetSideSpeedProfile(speed, ping_ms, playingSide)
-	local safeSpeed = math.max(speed or 0, 0)
-	local pingSec = (ping_ms or 35) / 1000
+	-- เงื่อนไขรีเซ็ตสถานะ BallGate กรณีบอลยังเล็งเราอยู่
+	RetargetFallbackTime = 0.38,
+	MultiBallResetWindow = 0.16,
 
-	if playingSide then
-		local nearDist = math.clamp((Cfg.NearCatchBase or 9.5) + safeSpeed * 0.022 + pingSec * 35, 9.5, 22.0)
-		local accBoost = safeSpeed >= 500 and 4 or (safeSpeed >= 240 and 2 or (safeSpeed < 75 and -2 or 0))
-		return {
-			effectiveSpeed = safeSpeed,
-			nearDist       = nearDist,
-			accBoost       = accBoost,
-		}
-	else
-		local scaledSpeed = math.clamp(safeSpeed * (Cfg.TrainingSpeedScale or 0.85), 10, 650)
-		local nearDist = math.clamp((Cfg.TrainingBaseDist or 8.5) + scaledSpeed * 0.025 + pingSec * 25, 8.5, 15.5)
-		local accBoost = scaledSpeed >= 280 and 2 or (scaledSpeed < 65 and -2 or 0)
-		return {
-			effectiveSpeed = scaledSpeed,
-			nearDist       = nearDist,
-			accBoost       = accBoost,
-		}
-	end
-end
+	-- Animation Grab ตอน Parry (ไม่รันตอนกด SPAM)
+	GrabAnimEnabled = true,
+	GrabAnimationId = "rbxassetid://14909890816",
+	GrabAnimCooldown = 0.08,
 
--- ปรับ Accuracy อัตโนมัติตามความเร็วบอล ปิง และฝั่ง
-local function GetAutoAccuracy(speed, ping_ms, playingSide)
-	if not Cfg.AutoAccuracy then
-		return math.clamp(Cfg.BaseAccuracy or 88, 1, 100)
-	end
-	local profile = GetSideSpeedProfile(speed, ping_ms, playingSide)
-	local acc = (Cfg.BaseAccuracy or 88) + profile.accBoost
-	if ping_ms >= 140 then
-		acc += 5
-	elseif ping_ms >= 80 then
-		acc += 3
-	end
-	return math.clamp(math.floor(acc + 0.5), 75, 98)
-end
+	-- Curve แบบไม่หันกล้อง: บอลช้าตีตรง / บอลเร็วสุ่มโค้ง
+	SlowBallSpeedThreshold = 450,
+	CurveSideAngle = 0.68,
+	CurveLiftAngle = 0.86,
+	CurveJitter = 0.28,
+	SnapWhenBallSpeedOver = 450,
+	SnapWhenDistUnder = 22,
 
-local parryLocked        = {}
-local lockTime           = {}
-local lastHitTick        = {}
-local lastDistToBall     = {}
-local stallEnterTime     = {}
-local trainingLockedBall = nil
-local trainingLockUntil  = 0
-local lastParryTime      = 0
-local activeParryTasks   = {}
-local Det_State = {
-	Infinity_Active   = false,
-	DeathSlash_Active = false,
-	TimeHole_Active   = false,
-	Pull_Active       = false,
-	Forcefield_Active = false,
+	-- ระบบแก้ตอนเผลอโดนจอแล้วบล็อกติดคูลดาวน์
+	CooldownRecoverEnabled = true,
+	CooldownRecoverMaxWait = 2.2,
+
+	-- ระบบตอน "เรา" ใช้สกิล Slashes of Fury เอง
+	PauseAutoParryDuringSelfFury = true,
+	SelfFuryAutoHitEnabled = true,
+	SelfFuryContactRadius = 5.5,
+	SelfFuryInterval = 0.045,
+	SelfFuryTotalHits = 35,
+	SelfFuryMaxFallbackSec = 4.5,
+
+	-- ระบบ Pre-Click
+	PreClickEnabled = true,
+	PreClickMinBallSpeed = 150,
+	PreClickPlayerRadius = 10,
+	PreClickBallDist = 36,
+	PreClickCooldown = 0.10,
+
+	-- ระบบ Anti-Dribble
+	AntiDribbleEnabled = true,
+	AntiDribbleRange = 26,
+	AntiDribbleDelay = 0.11,
+	AntiDribbleCooldown = 0.30,
+
+	-- ระบบ Cooldown Protection
+	CooldownProtectionEnabled = true,
+	CooldownBlockThreshold = 0.40,
+	PanicCloseDistance = 23.0,
+	MaxImpactTimeSec = 0.24,
+	CooldownAbilityDebounce = 0.22,
+	CooldownAbilityKey = Enum.KeyCode.Q,
+	CooldownTrackWindow = 2.2,
+
+	-- ระบบกัน Phantom
+	AntiPhantomDashEnabled = true,
+	OnlyWhenPhantomInLobby = true,
+	DashStuds = 3.2,
+	MaxEngageDistance = 12,
+	FreezePrevSpeedThreshold = 190,
+	FreezeStopSpeedThreshold = 3,
+	DashCooldown = 0.30,
+
+	-- ระบบกัน Slashes of Fury ของศัตรู
+	FuryTriggerEnabled = true,
+	FuryTargetHitCount = 34,
+	FuryMaxDistance = 22,
+	FuryHitStep = 1,
+	FuryHitCooldown = 0,
+	FuryHoldSpeedOffset = 40,
+	FuryBurstCount = 5,
+	FuryBurstInterval = 0,
+	FuryActiveGraceWindow = 0,
+	FuryHoldAfterEnd = 0,
+
+	-- ปุ่ม Spam
+	SpamEnabled = false,
+	SpamInterval = 0.015,
 }
-local LastSingularityActiveTime = 0
-local LastFrameTarget = {}
-local Tornado_Time = nil
-local StatusText = "Ready"
 
--- ================================================================
--- PRY RESOLVED PARRY ENGINE
--- ================================================================
-local sendParry = nil
-local _PryEngine = {}
-
-do
-	local Services = setmetatable({}, {
-		__index = function(self, name)
-			local svc = cloneref(game:GetService(name))
-			rawset(self, name, svc)
-			return svc
-		end,
-	})
-
-	local table_unpack = table.unpack or unpack
-	local table_create = table.create or function() return {} end
-	local table_pack   = table.pack or function(...) return { n = select("#", ...), ... } end
-
-	local PryState = {
-		destroyed = false,
-		parry_count = 0,
-		cached_refs = nil,
-	}
-
-	local function type_of_safe(v)
-		if typeof then
-			local ok, r = pcall(typeof, v)
-			if ok then return r end
-		end
-		return type(v)
+local function normalizeImageAsset(url)
+	if type(url) ~= "string" then return "" end
+	local trimmed = url:match("^%s*(.-)%s*$")
+	if trimmed == "" then return "" end
+	if trimmed:match("^rbxassetid://") or trimmed:match("^rbxasset://") then
+		return trimmed
 	end
-
-	local function is_buffer(v)
-		if v == nil then return false end
-		if type_of_safe(v) == "buffer" then return true end
-		if buffer and buffer.len then
-			local ok, len = pcall(buffer.len, v)
-			return ok and type(len) == "number"
-		end
-		return false
+	local assetId = trimmed:match("[?&]id=(%d+)") or trimmed:match("(%d+)$")
+	if assetId then
+		return "rbxassetid://" .. assetId
 	end
-
-	local function xor_bufs_pure(a, b)
-		if not (is_buffer(a) and is_buffer(b)) then return nil end
-		if not (buffer and buffer.len and buffer.readu8 and buffer.create and buffer.writeu8 and bit32 and bit32.bxor) then
-			return nil
-		end
-		local okA, lenA = pcall(buffer.len, a)
-		local okB, lenB = pcall(buffer.len, b)
-		if not okA or not okB or lenA ~= lenB or lenA <= 0 then return nil end
-		local out = buffer.create(lenA)
-		for i = 0, lenA - 1 do
-			buffer.writeu8(out, i, bit32.bxor(buffer.readu8(a, i), buffer.readu8(b, i)))
-		end
-		return out
-	end
-
-	local function read_box(v)
-		if type(v) ~= "table" then return v, nil, false end
-		local s4 = rawget(v, 4)
-		if s4 ~= nil then return s4, 4, true end
-		for k, item in pairs(v) do
-			if item ~= nil then return item, k, true end
-		end
-		return nil, 4, true
-	end
-
-	local function get_ups(fn)
-		if type(fn) ~= "function" then return {} end
-		if getupvalues then
-			local ok, r = pcall(getupvalues, fn)
-			if ok and type(r) == "table" then return r end
-		end
-		if debug and debug.getupvalues then
-			local ok, r = pcall(debug.getupvalues, fn)
-			if ok and type(r) == "table" then return r end
-		end
-		return {}
-	end
-
-	local function safe_require(mod)
-		if not mod or not mod:IsA("ModuleScript") then return false, "missing or not ModuleScript" end
-		local ok, res = pcall(require, mod)
-		if ok then return true, res end
-		if getthreadidentity and setthreadidentity then
-			local okId, prevId = pcall(getthreadidentity)
-			if okId and type(prevId) == "number" and prevId < 7 then
-				pcall(setthreadidentity, 8)
-				local ok2, res2 = pcall(require, mod)
-				pcall(setthreadidentity, prevId)
-				if ok2 then return true, res2 end
-				return false, tostring(res2)
-			end
-		end
-		return false, tostring(res)
-	end
-
-	local function find_swords_controller()
-		local ctrl = Services.ReplicatedStorage:FindFirstChild("Controllers")
-		if not ctrl then return nil end
-		for _, ch in ipairs(ctrl:GetChildren()) do
-			if string.match(ch.Name, "^SwordsController") then return ch end
-		end
-		return nil
-	end
-
-	local function is_u5(tbl)
-		if type(tbl) ~= "table" then return false end
-		local seq_v = read_box(rawget(tbl, 1))
-		local k1_v  = read_box(rawget(tbl, 3))
-		local k2_v  = read_box(rawget(tbl, 4))
-		local rem_v = read_box(rawget(tbl, 13))
-		return type(seq_v) == "number"
-			and type(rawget(tbl, 2)) == "function"
-			and is_buffer(k1_v) and is_buffer(k2_v)
-			and type(rawget(tbl, 5)) == "function"
-			and type(rawget(tbl, 6)) == "function"
-			and type(rawget(tbl, 7)) == "function"
-			and type(rawget(tbl, 8)) == "function"
-			and type(rawget(tbl, 9)) == "function"
-			and type_of_safe(rem_v) == "Instance" and rem_v:IsA("RemoteEvent")
-	end
-
-	local function find_u5_table(u5_fn)
-		if type(u5_fn) ~= "function" then return nil end
-		local ups = get_ups(u5_fn)
-		if is_u5(ups[31]) then return ups[31] end
-		for _, val in pairs(ups) do
-			if is_u5(val) then return val end
-		end
-		return nil
-	end
-
-	local function find_top_table(pry_req)
-		if type(pry_req) ~= "function" then return nil end
-		local ups = get_ups(pry_req)
-		local p31 = ups[31]
-		if type(p31) == "table" and type(rawget(p31, 5)) == "function" then
-			local u5t = find_u5_table(rawget(p31, 5))
-			if u5t then return u5t end
-		end
-		for _, val in pairs(ups) do
-			if type(val) == "table" and type(rawget(val, 5)) == "function" then
-				local u5t = find_u5_table(rawget(val, 5))
-				if u5t then return u5t end
-			end
-		end
-		return nil
-	end
-
-	function _PryEngine.resolve_refs(force)
-		if not force and PryState.cached_refs then
-			local c = PryState.cached_refs
-			if c.u5_31 and c.pryMod and c.pryMod.Parent ~= nil then return c end
-		end
-
-		local sc = find_swords_controller()
-		local pry_mod = sc and sc:FindFirstChild("PRY")
-		local bir_mod = sc and sc:FindFirstChild("BlockInputReport")
-
-		local refs = {
-			pryMod = pry_mod,
-			birMod = bir_mod,
-			u5_31 = nil,
-		}
-
-		if pry_mod and pry_mod:IsA("ModuleScript") then
-			local ok, reqFn = safe_require(pry_mod)
-			if ok and type(reqFn) == "function" then
-				refs.u5_31 = find_top_table(reqFn)
-			end
-		end
-
-		if type(refs.u5_31) == "table" then
-			local u5t = refs.u5_31
-			refs.boxSeq = rawget(u5t, 1)
-			refs.xorBuf = rawget(u5t, 2)
-			refs.boxK1 = rawget(u5t, 3)
-			refs.boxK2 = rawget(u5t, 4)
-			refs.serializeArgs = rawget(u5t, 5)
-			refs.toBase32 = rawget(u5t, 6)
-			refs.blake2sMac = rawget(u5t, 7)
-			refs.fmtMsg = rawget(u5t, 8)
-			refs.randBuf = rawget(u5t, 9)
-			refs.reorder = rawget(u5t, 10)
-			refs.remoteBox = rawget(u5t, 13)
-		end
-
-		PryState.cached_refs = refs
-		return refs
-	end
-
-	local function uses_ball2()
-		local sf = Services.ReplicatedStorage:FindFirstChild("Shared")
-		local m = sf and sf:FindFirstChild("UseBall2")
-		if not m then return false end
-		local ok, r = safe_require(m)
-		if not ok then return false end
-		if type(r) == "function" then
-			local okC, flag = pcall(r)
-			return okC and flag == true
-		elseif type(r) == "boolean" then
-			return r
-		elseif type(r) == "table" and type(r.Enabled) == "boolean" then
-			return r.Enabled
-		end
-		return r == true
-	end
-
-	local function sync_bir(refs)
-		if not refs or not refs.birMod then return end
-		local ok, bir = safe_require(refs.birMod)
-		if not ok or type(bir) ~= "table" then return end
-		if rawget(bir, "_lastSentInputType") ~= nil then return end
-		if type(rawget(bir, "Send")) ~= "function" then return end
-
-		local arg = "Mouse"
-		pcall(function()
-			local li = Services.UserInputService:GetLastInputType()
-			if li == Enum.UserInputType.Touch then arg = "Touch"
-			elseif li == Enum.UserInputType.Keyboard then arg = "Keyboard"
-			elseif tostring(li):find("Gamepad") then arg = "Gamepad"
-			end
-		end)
-		pcall(function() bir:Send(arg) end)
-	end
-
-	local function pack_header(reorder_fn, next_seq, ts, mac, ser)
-		local fallback = { next_seq, mac, ser, ts }
-		if type(reorder_fn) ~= "function" then return fallback, 4 end
-		local packed = table_pack(pcall(reorder_fn, next_seq, ts, mac, ser))
-		if packed[1] ~= true then return fallback, 4 end
-		local total = (packed.n or #packed) - 1
-		local trimmed = 0
-		for i = total, 1, -1 do
-			if packed[i + 1] ~= nil then trimmed = i; break end
-		end
-		if trimmed <= 0 then return fallback, 4 end
-		local out = table_create(trimmed)
-		for i = 1, trimmed do out[i] = packed[i + 1] end
-		return out, trimmed
-	end
-
-	function _PryEngine.parry(opts)
-		opts = type(opts) == "table" and opts or {}
-		if PryState.destroyed then return { ok = false, error = "destroyed" } end
-
-		local refs = _PryEngine.resolve_refs(false)
-		if not refs.u5_31 then
-			refs = _PryEngine.resolve_refs(true)
-		end
-		if not refs.u5_31 then
-			return { ok = false, error = "PRY u5_31 not found" }
-		end
-
-		local _, seq_idx = read_box(refs.boxSeq)
-		local k1_buf, k1_idx = read_box(refs.boxK1)
-		local k2_buf, k2_idx = read_box(refs.boxK2)
-		local rem_raw = read_box(refs.remoteBox)
-
-		if type(refs.boxSeq) ~= "table"
-			or type(refs.boxK1) ~= "table"
-			or type(refs.boxK2) ~= "table"
-			or not is_buffer(k1_buf)
-			or not is_buffer(k2_buf)
-			or type(refs.xorBuf) ~= "function"
-			or type(refs.serializeArgs) ~= "function"
-			or type(refs.toBase32) ~= "function"
-			or type(refs.blake2sMac) ~= "function"
-			or type(refs.fmtMsg) ~= "function"
-			or type(refs.randBuf) ~= "function"
-			or type_of_safe(rem_raw) ~= "Instance"
-			or not rem_raw:IsA("RemoteEvent")
-		then
-			return { ok = false, error = "incomplete PRY slots" }
-		end
-
-		local camera = Services.Workspace.CurrentCamera
-		local cam_cf = opts.camCF or (camera and camera.CFrame or CFrame.identity)
-		local mouse_vec = { 0, 0 }
-		if type(opts.mouseVec) == "table" then
-			mouse_vec = { tonumber(opts.mouseVec[1]) or 0, tonumber(opts.mouseVec[2]) or 0 }
-		else
-			local okM, loc = pcall(function() return Services.UserInputService:GetMouseLocation() end)
-			if okM and loc then
-				mouse_vec = { loc.X, loc.Y }
-			elseif camera then
-				mouse_vec = { camera.ViewportSize.X * 0.5, camera.ViewportSize.Y * 0.5 }
-			end
-		end
-
-		local payload_args, payload_n
-		if uses_ball2() then
-			local look_ray_cf = cam_cf
-			if camera then
-				local ray = camera:ScreenPointToRay(mouse_vec[1], mouse_vec[2], 0)
-				look_ray_cf = CFrame.lookAt(ray.Origin, ray.Origin + ray.Direction)
-			end
-			payload_args = { cam_cf, look_ray_cf, false }
-			payload_n = 3
-		else
-			local dur = tonumber(opts.parryDuration) or 0.5
-			local targets = type(opts.targets) == "table" and opts.targets or {}
-			payload_args = { dur, cam_cf, targets, mouse_vec, false }
-			payload_n = 5
-		end
-
-		local okKey, key32 = pcall(refs.xorBuf, k1_buf, k2_buf)
-		if not okKey or not is_buffer(key32) then
-			key32 = xor_bufs_pure(k1_buf, k2_buf)
-		end
-		if not is_buffer(key32) then
-			return { ok = false, error = "xorBuf failed" }
-		end
-
-		local prev_seq = tonumber(rawget(refs.boxSeq, seq_idx or 4)) or 0
-		local next_seq = prev_seq + 1
-		local ts = math.floor(Services.Workspace:GetServerTimeNow() * 100)
-
-		local okSer, ser = pcall(refs.serializeArgs, table_unpack(payload_args, 1, payload_n))
-		if not okSer or type(ser) ~= "string" then
-			return { ok = false, error = "serializeArgs failed" }
-		end
-
-		local okMsg, msg = pcall(refs.fmtMsg, next_seq, ts, "OK", ser)
-		if not okMsg or type(msg) ~= "string" then
-			return { ok = false, error = "fmtMsg failed" }
-		end
-
-		local okDig, digest32 = pcall(refs.blake2sMac, key32, msg)
-		if not okDig or not is_buffer(digest32) then
-			return { ok = false, error = "blake2sMac failed" }
-		end
-
-		local okMac, mac = pcall(refs.toBase32, digest32)
-		if not okMac or type(mac) ~= "string" then
-			return { ok = false, error = "toBase32 failed" }
-		end
-
-		local okRand, r32 = pcall(refs.randBuf, 32)
-		if not okRand or not is_buffer(r32) then
-			return { ok = false, error = "randBuf failed" }
-		end
-
-		local okNewK1, new_k1 = pcall(refs.xorBuf, key32, r32)
-		if not okNewK1 or not is_buffer(new_k1) then
-			return { ok = false, error = "k1 rotation failed" }
-		end
-
-		local header_args, header_count = pack_header(refs.reorder, next_seq, ts, mac, ser)
-		local total = header_count + payload_n
-		local fire_args = table_create(total)
-		for i = 1, header_count do fire_args[i] = header_args[i] end
-		for i = 1, payload_n do fire_args[header_count + i] = payload_args[i] end
-
-		local fire_ok, fire_err = pcall(function()
-			rem_raw:FireServer(table_unpack(fire_args, 1, total))
-		end)
-
-		if fire_ok then
-			rawset(refs.boxSeq, seq_idx or 4, next_seq)
-			rawset(refs.boxK1, k1_idx or 4, new_k1)
-			rawset(refs.boxK2, k2_idx or 4, r32)
-			PryState.parry_count += 1
-			sync_bir(refs)
-		end
-
-		return { ok = fire_ok, error = fire_err and tostring(fire_err) or nil }
-	end
-
-	_G._KAIMOOK_PRY_DESTROY = function()
-		PryState.destroyed = true
-	end
+	return trimmed
 end
 
-sendParry = function(directionCF, targetsMap, aimVec, duration)
-	local r = _PryEngine.parry({
-		camCF = directionCF,
-		targets = targetsMap,
-		mouseVec = aimVec,
-		parryDuration = duration or 0.5,
-	})
-	return r and r.ok == true
+local State = {
+	divisorMultiplier = 1.0,
+	parries = 0,
+	lastParryClock = 0,
+	lastParryAttemptClock = 0,
+	lastTrainingFireClock = 0,
+	lastCooldownAbilityClock = 0,
+	lastPreClickClock = 0,
+	lastAntiDribbleClock = 0,
+	waitingCooldownRecover = false,
+	cooldownRecoverStarted = 0,
+	tornadoTime = tick(),
+	infinityActive = false,
+	deathslashActive = false,
+	timeholeActive = false,
+	slashesoffuryActive = false,
+	selfFuryStartedAt = 0,
+	selfFuryContactTriggered = false,
+	selfFuryBarrageActive = false,
+	lerpRadians = 0,
+	lastWarping = tick(),
+	curving = tick(),
+	lastDashTime = 0,
+	lastPhantomScan = 0,
+	phantomDetected = false,
+	phantomPulseUntil = 0,
+	phantomDashedInPulse = false,
+	parryExhaustedUntil = 0,
+	lastParriedTime = 0,
+	conn = nil,
+	furyConn = nil,
+	furyRemovingConn = nil,
+	spamTask = nil,
+}
+
+local rng = Random.new()
+local Alive = Workspace:FindFirstChild("Alive") or Workspace:WaitForChild("Alive")
+local Runtime = Workspace:FindFirstChild("Runtime") or Workspace:WaitForChild("Runtime")
+
+local function getCharacterRoot(char)
+	if not char then return nil end
+	return char.PrimaryPart or char:FindFirstChild("HumanoidRootPart")
 end
 
--- ================================================================
--- BALL SYSTEM: SEPARATED PLAYING VS WAITING/TRAINING + AIM CHECK
--- ================================================================
-local Real_Ball_Position, Tracked_Ball = nil, nil
-local Is_Curved_Data = {}
-
-local function isTrainingBall(ball)
-	if not ball or not ball.Parent then return false end
-	local parent = ball.Parent
-	return parent and (parent.Name == "TrainingBalls" or tostring(parent.Name):find("Training") ~= nil)
+-- ============================================================
+-- MATCH / TRAINING ZONE GUARD (อ้างอิง ServerInfo + Balls)
+-- ============================================================
+local function getServerInfoBool(name)
+	local serverInfo = ReplicatedStorage:FindFirstChild("ServerInfo")
+	local val = serverInfo and serverInfo:FindFirstChild(name)
+	return (val and val:IsA("BoolValue") and val.Value == true) or false
 end
 
--- ฝั่ง Playing: อยู่ในโฟลเดอร์ Alive หรือมีโฟลเดอร์ Balls โดยไม่มี TrainingBalls
-local function isInPlayingSide(char)
-	local alive = Workspace:FindFirstChild("Alive")
-	if alive and char and char:IsDescendantOf(alive) then
-		return true
-	end
+local function hasRealBallInMatch()
 	local ballsFolder = Workspace:FindFirstChild("Balls")
-	if ballsFolder and #ballsFolder:GetChildren() > 0 and not Workspace:FindFirstChild("TrainingBalls") then
-		return true
+	if not ballsFolder then return false end
+	for _, ball in ipairs(ballsFolder:GetChildren()) do
+		if ball:GetAttribute("realBall") then
+			return true
+		end
 	end
 	return false
 end
 
-local function clearBallState(child)
-	if trainingLockedBall == child then
-		trainingLockedBall = nil
-		trainingLockUntil = 0
+local function hasTrainingBallActive()
+	local trainingFolder = Workspace:FindFirstChild("TrainingBalls")
+	if not trainingFolder then return false end
+	for _, inst in ipairs(trainingFolder:GetChildren()) do
+		if inst:IsA("BasePart") then
+			return true
+		end
 	end
-	parryLocked[child] = nil
-	lockTime[child] = nil
-	lastHitTick[child] = nil
-	lastDistToBall[child] = nil
-	stallEnterTime[child] = nil
-	LastFrameTarget[child] = nil
-	local d = Is_Curved_Data[child]
-	if d and d.TargetConn then
-		pcall(function() d.TargetConn:Disconnect() end)
+	return false
+end
+
+local function isInMatchOrTraining()
+	local char = LocalPlayer.Character
+	local root = getCharacterRoot(char)
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not char or not root or not hum or hum.Health <= 0 then
+		return false
 	end
-	Is_Curved_Data[child] = nil
-	if activeParryTasks[child] then
-		pcall(function() task.cancel(activeParryTasks[child]) end)
-		activeParryTasks[child] = nil
+
+	if hasTrainingBallActive() or getServerInfoBool("isTrainingMatch") then
+		return true
+	end
+
+	local inAlive = (Alive ~= nil and char.Parent == Alive)
+	if inAlive and hasRealBallInMatch() then
+		return true
+	end
+
+	return getServerInfoBool("isRankedMatch") or getServerInfoBool("isDuelMatchServer")
+end
+
+local function canRemoteFire()
+	return ParryConfig.Enabled and isInMatchOrTraining()
+end
+
+-- ============================================================
+-- SELF SLASHES OF FURY STATE
+-- ============================================================
+local function stopSelfFuryState()
+	State.slashesoffuryActive = false
+	State.selfFuryStartedAt = 0
+	State.selfFuryContactTriggered = false
+	State.selfFuryBarrageActive = false
+end
+
+local function isSelfFuryStillActive()
+	if not State.slashesoffuryActive and not State.selfFuryBarrageActive then
+		return false
+	end
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not char or not hum or hum.Health <= 0 then
+		return false
+	end
+	if char:GetAttribute("AbilityActive") == false then
+		return false
+	end
+	if State.selfFuryStartedAt > 0 and (os.clock() - State.selfFuryStartedAt) > (ParryConfig.SelfFuryMaxFallbackSec or 4.5) then
+		return false
+	end
+	return true
+end
+
+local function shouldPauseAutoParryForSelfFury()
+	if not ParryConfig.PauseAutoParryDuringSelfFury then
+		return false
+	end
+	if not isSelfFuryStillActive() then
+		if State.slashesoffuryActive or State.selfFuryBarrageActive then
+			stopSelfFuryState()
+		end
+		return false
+	end
+	return true
+end
+
+local function beginSelfFuryWindow()
+	State.slashesoffuryActive = true
+	if State.selfFuryStartedAt == 0 then
+		State.selfFuryStartedAt = os.clock()
+	end
+	State.selfFuryContactTriggered = false
+	State.selfFuryBarrageActive = false
+end
+
+-- ============================================================
+-- GRABPARRY ANIMATION RUNNER
+-- ============================================================
+local _GrabParryTrack = nil
+local _GrabParryChar = nil
+local _LastGrabParryClock = 0
+
+local function playGrabParryAnimation()
+	if not ParryConfig.GrabAnimEnabled then return end
+	local now = os.clock()
+	if (now - _LastGrabParryClock) < (ParryConfig.GrabAnimCooldown or 0.08) then
+		return
+	end
+	_LastGrabParryClock = now
+
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local animator = hum and (hum:FindFirstChildOfClass("Animator") or hum)
+	if not animator then return end
+
+	pcall(function()
+		if _GrabParryChar ~= char or not _GrabParryTrack then
+			if _GrabParryTrack then
+				pcall(function()
+					_GrabParryTrack:Stop(0.02)
+					_GrabParryTrack:Destroy()
+				end)
+			end
+			local anim = Instance.new("Animation")
+			anim.AnimationId = ParryConfig.GrabAnimationId
+			_GrabParryTrack = animator:LoadAnimation(anim)
+			_GrabParryTrack.Priority = Enum.AnimationPriority.Action4
+			_GrabParryChar = char
+		end
+		if _GrabParryTrack.IsPlaying then
+			_GrabParryTrack:Stop(0.01)
+		end
+		_GrabParryTrack:Play(0.01, 1, 1.25)
+	end)
+end
+
+-- ============================================================
+-- FLOATING TOGGLE BUTTON + SPAM BUTTON
+-- ============================================================
+local syncSpamVisual = nil
+
+task.spawn(function()
+	local parentGui
+	pcall(function()
+		if gethui then
+			parentGui = gethui()
+		end
+	end)
+	if not parentGui then
+		local ok = pcall(function()
+			local probe = Instance.new("Folder")
+			probe.Parent = CoreGui
+			probe:Destroy()
+		end)
+		parentGui = ok and CoreGui or LocalPlayer:WaitForChild("PlayerGui")
+	end
+
+	local oldGui = parentGui:FindFirstChild("รักไข่APmook")
+	if oldGui then oldGui:Destroy() end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "รักไข่APmook"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 10000
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.Parent = parentGui
+
+	local bgAsset = normalizeImageAsset(ParryConfig.BackgroundImageUrl)
+
+	local function attachBackground(parentButton, cornerRadius)
+		local bg = Instance.new("ImageLabel")
+		bg.Name = "BackgroundImage"
+		bg.Size = UDim2.fromScale(1, 1)
+		bg.Position = UDim2.fromScale(0, 0)
+		bg.BackgroundTransparency = 1
+		bg.Image = bgAsset
+		bg.ImageTransparency = tonumber(ParryConfig.BackgroundImageTransparency) or 0.25
+		bg.ScaleType = ParryConfig.BackgroundScaleType or Enum.ScaleType.Crop
+		bg.Visible = (bgAsset ~= "")
+		bg.ZIndex = 0
+		bg.Parent = parentButton
+		Instance.new("UICorner", bg).CornerRadius = cornerRadius
+		return bg
+	end
+
+	local btn = Instance.new("TextButton")
+	btn.Name = "ToggleBtn"
+	btn.Size = UDim2.fromOffset(58, 58)
+	btn.Position = UDim2.new(0.03, 0, 0.5, 0)
+	btn.AnchorPoint = Vector2.new(0, 0.5)
+	btn.BackgroundColor3 = ParryConfig.Enabled and Color3.fromRGB(18, 38, 28) or Color3.fromRGB(36, 20, 24)
+	btn.BackgroundTransparency = 0.65
+	btn.Text = ParryConfig.Enabled and "ON" or "OFF"
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 15
+	btn.TextColor3 = ParryConfig.Enabled and Color3.fromRGB(110, 255, 165) or Color3.fromRGB(255, 110, 130)
+	btn.ZIndex = 2
+	btn.Active = true
+	btn.Draggable = true
+	btn.AutoButtonColor = true
+	btn.Parent = gui
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(1, 0)
+	attachBackground(btn, UDim.new(1, 0))
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = ParryConfig.Enabled and Color3.fromRGB(110, 255, 165) or Color3.fromRGB(255, 110, 130)
+	stroke.Thickness = 2.5
+	stroke.Transparency = 0.65
+	stroke.Parent = btn
+
+	local spamBtn = Instance.new("TextButton")
+	spamBtn.Name = "SpamBtn"
+	spamBtn.Size = UDim2.fromOffset(74, 36)
+	spamBtn.Position = UDim2.new(0.03, 0, 0.59, 0)
+	spamBtn.AnchorPoint = Vector2.new(0, 0.5)
+	spamBtn.BackgroundColor3 = Color3.fromRGB(36, 22, 28)
+	spamBtn.BackgroundTransparency = 0.25
+	spamBtn.Text = "SPAM: OFF"
+	spamBtn.Font = Enum.Font.GothamBlack
+	spamBtn.TextSize = 11
+	spamBtn.TextColor3 = Color3.fromRGB(255, 130, 145)
+	spamBtn.ZIndex = 2
+	spamBtn.Active = true
+	spamBtn.Draggable = true
+	spamBtn.Parent = gui
+	Instance.new("UICorner", spamBtn).CornerRadius = UDim.new(0, 10)
+	attachBackground(spamBtn, UDim.new(0, 10))
+
+	syncSpamVisual = function()
+		if ParryConfig.SpamEnabled then
+			spamBtn.Text = "SPAM: ON"
+			spamBtn.TextColor3 = Color3.fromRGB(120, 255, 180)
+			spamBtn.BackgroundColor3 = Color3.fromRGB(18, 46, 34)
+		else
+			spamBtn.Text = "SPAM: OFF"
+			spamBtn.TextColor3 = Color3.fromRGB(255, 130, 145)
+			spamBtn.BackgroundColor3 = Color3.fromRGB(36, 22, 28)
+		end
+	end
+
+	local function syncBtnVisual()
+		if ParryConfig.Enabled then
+			btn.Text = "ON"
+			btn.TextColor3 = Color3.fromRGB(110, 255, 165)
+			btn.BackgroundColor3 = Color3.fromRGB(18, 38, 28)
+			stroke.Color = Color3.fromRGB(110, 255, 165)
+		else
+			btn.Text = "OFF"
+			btn.TextColor3 = Color3.fromRGB(255, 110, 130)
+			btn.BackgroundColor3 = Color3.fromRGB(36, 20, 24)
+			stroke.Color = Color3.fromRGB(255, 110, 130)
+		end
+	end
+
+	btn.MouseButton1Click:Connect(function()
+		ParryConfig.Enabled = not ParryConfig.Enabled
+		if not ParryConfig.Enabled then
+			ParryConfig.SpamEnabled = false
+			syncSpamVisual()
+			stopSelfFuryState()
+			State.waitingCooldownRecover = false
+			State.phantomDashedInPulse = false
+		end
+		syncBtnVisual()
+	end)
+
+	spamBtn.MouseButton1Click:Connect(function()
+		if not isInMatchOrTraining() then
+			ParryConfig.SpamEnabled = false
+			syncSpamVisual()
+			return
+		end
+		ParryConfig.SpamEnabled = not ParryConfig.SpamEnabled
+		syncSpamVisual()
+	end)
+end)
+-- ============================================================
+-- BALLGATE & DIVISOR
+-- ============================================================
+local BallGate = {}
+local Fury_State = {}
+
+local function getBallGate(ball)
+	local entry = BallGate[ball]
+	if not entry then
+		entry = { flag = 0, hitAt = 0, prevSpeed = 0 }
+		BallGate[ball] = entry
+	end
+	return entry
+end
+
+local function updateBallGate(ball, targetName)
+	local entry = getBallGate(ball)
+	if targetName ~= LocalPlayer.Name then
+		if entry.flag ~= 0 then entry.flag = 0 end
+		return entry
+	end
+	if entry.flag == 1 and (tick() - entry.hitAt) >= ParryConfig.RetargetFallbackTime then
+		entry.flag = 0
+	end
+	return entry
+end
+
+local function resetAllBallGatesToReady()
+	for _, entry in pairs(BallGate) do
+		entry.flag = 0
 	end
 end
 
-local function setupFolderListener(folder)
-	if not folder then return end
-
-	connect(folder.ChildAdded, function(child)
-		if child:IsA("BasePart") then
-			parryLocked[child] = true
-			lockTime[child] = os.clock()
-			lastHitTick[child] = 0
-			lastDistToBall[child] = nil
-			stallEnterTime[child] = nil
-			Is_Curved_Data[child] = nil
-
-			task.delay(0.03, function()
-				if Running and child and child.Parent and parryLocked[child] == true then
-					parryLocked[child] = false
-				end
-			end)
+local function hookBallTargetReset(ball)
+	if not ball or ball:GetAttribute("_GateHooked") then return end
+	ball:SetAttribute("_GateHooked", true)
+	ball:GetAttributeChangedSignal("target"):Connect(function()
+		local t = ball:GetAttribute("target")
+		if t ~= LocalPlayer.Name then
+			getBallGate(ball).flag = 0
 		end
 	end)
-
-	connect(folder.ChildRemoved, function(child)
-		if child:IsA("BasePart") then
-			clearBallState(child)
-		end
+	ball.Destroying:Connect(function()
+		BallGate[ball] = nil
 	end)
 end
 
-setupFolderListener(Workspace:FindFirstChild("Balls"))
-setupFolderListener(Workspace:FindFirstChild("TrainingBalls"))
+local function updateDivisor()
+	State.divisorMultiplier = 0.72 + (math.clamp(ParryConfig.Accuracy, 1, 100) - 1) * (0.88 / 99)
+end
+updateDivisor()
 
-connect(Workspace.ChildAdded, function(child)
-	if child.Name == "Balls" or child.Name == "TrainingBalls" then
-		setupFolderListener(child)
+-- ============================================================
+-- COOLDOWN CHECK & RECOVER
+-- ============================================================
+local function isBlockInCooldown()
+	local threshold = tonumber(ParryConfig.CooldownBlockThreshold) or 0.40
+	local ok, inCd = pcall(function()
+		local hotbar = LocalPlayer:FindFirstChild("PlayerGui")
+			and LocalPlayer.PlayerGui:FindFirstChild("Hotbar")
+		local block = hotbar and hotbar:FindFirstChild("Block")
+		local grad = block and block:FindFirstChildOfClass("UIGradient")
+		if grad and typeof(grad.Offset) == "Vector2" then
+			return grad.Offset.Y < threshold
+		end
+		return false
+	end)
+	return ok and inCd or false
+end
+
+local function markTouchOrBlockCooldownCheck()
+	if not ParryConfig.Enabled or not ParryConfig.CooldownRecoverEnabled then return end
+	if isBlockInCooldown() then
+		State.waitingCooldownRecover = true
+		State.cooldownRecoverStarted = os.clock()
+	end
+end
+
+local function updateCooldownRecoverState()
+	if not State.waitingCooldownRecover then return end
+	if not ParryConfig.Enabled or not ParryConfig.CooldownRecoverEnabled then
+		State.waitingCooldownRecover = false
+		return
+	end
+	local now = os.clock()
+	if (now - (State.cooldownRecoverStarted or now)) > (ParryConfig.CooldownRecoverMaxWait or 2.2) then
+		State.waitingCooldownRecover = false
+		resetAllBallGatesToReady()
+		return
+	end
+	if not isBlockInCooldown() then
+		State.waitingCooldownRecover = false
+		State.lastParryClock = 0
+		resetAllBallGatesToReady()
+	end
+end
+
+UserInputService.TouchTap:Connect(function(_, gameProcessed)
+	if gameProcessed then markTouchOrBlockCooldownCheck() end
+end)
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if input.UserInputType == Enum.UserInputType.Touch then
+		markTouchOrBlockCooldownCheck()
+	elseif input.KeyCode == ParryConfig.BlockKey and not gameProcessed then
+		markTouchOrBlockCooldownCheck()
 	end
 end)
 
-pcall(function()
-	local net = ReplicatedStorage:FindFirstChild("Packages")
-	net = net and net:FindFirstChild("_Index")
-	net = net and net:FindFirstChild("sleitnick_net@0.1.0")
-	net = net and net:FindFirstChild("net")
-	if net then
-		for _, child in ipairs(net:GetChildren()) do
-			if child:IsA("UnreliableRemoteEvent") and child.Name ~= "URE/ReplicateBallPosition" then
-				connect(child.OnClientEvent, function(arg, arg2)
-					if not arg or not arg.Parent then
-						if arg == Tracked_Ball then Tracked_Ball = nil; Real_Ball_Position = nil end
-						return
-					end
-					Tracked_Ball = arg; Real_Ball_Position = arg2
-				end)
+-- ============================================================
+-- PHANTOM SKILL SCANNER & DASH
+-- ============================================================
+local function looksLikePhantom(val)
+	if type(val) ~= "string" then return false end
+	return string.find(string.lower(val), "phantom", 1, true) ~= nil
+end
+
+local function triggerPhantomPulse()
+	local now = os.clock()
+	if now > (State.phantomPulseUntil or 0) then
+		State.phantomDashedInPulse = false
+	end
+	State.phantomDetected = true
+	State.phantomPulseUntil = now + 1.2
+end
+
+local function scanForPhantomInLobby()
+	local nowClock = os.clock()
+	if nowClock <= (State.phantomPulseUntil or 0) then
+		State.phantomDetected = true
+		return true
+	elseif State.phantomDashedInPulse then
+		State.phantomDashedInPulse = false
+	end
+	local now = tick()
+	if (now - State.lastPhantomScan) < 0.20 then return State.phantomDetected end
+	State.lastPhantomScan = now
+
+	if Runtime then
+		for _, obj in ipairs(Runtime:GetChildren()) do
+			if obj.Name == "maxTransmission" or obj.Name == "transmissionpart" or looksLikePhantom(obj.Name) then
+				State.phantomDetected = true
+				return true
+			end
+		end
+	end
+
+	local attrKeys = { "EquippedAbility", "CurrentlyEquippedAbility", "Ability", "ActiveAbility", "Skill", "CurrentAbility" }
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer then
+			for _, key in ipairs(attrKeys) do
+				if looksLikePhantom(plr:GetAttribute(key)) then
+					State.phantomDetected = true
+					return true
+				end
+			end
+		end
+	end
+
+	State.phantomDetected = false
+	return false
+end
+
+local function tryAntiPhantomDash(ball, speed, gate)
+	if not ParryConfig.AntiPhantomDashEnabled or not ParryConfig.Enabled then return end
+	if shouldPauseAutoParryForSelfFury() then return end
+	if ParryConfig.OnlyWhenPhantomInLobby and not scanForPhantomInLobby() then return end
+
+	local now = tick()
+	if (now - State.lastDashTime) < ParryConfig.DashCooldown then return end
+
+	local prevSpeed = gate.prevSpeed or 0
+	local suddenStop = (prevSpeed >= ParryConfig.FreezePrevSpeedThreshold) and (speed <= ParryConfig.FreezeStopSpeedThreshold)
+	if not suddenStop then return end
+
+	local char = LocalPlayer.Character
+	local root = getCharacterRoot(char)
+	if not root then return end
+
+	local delta = ball.Position - root.Position
+	local dist = delta.Magnitude
+	if dist <= 0.5 or dist > ParryConfig.MaxEngageDistance then return end
+
+	local stepDist = math.min(ParryConfig.DashStuds, dist)
+	local nextPos = root.Position + (delta.Unit * stepDist)
+	local lookCF = CFrame.lookAt(nextPos, Vector3.new(ball.Position.X, nextPos.Y, ball.Position.Z))
+
+	State.lastDashTime = now
+	State.phantomDashedInPulse = true
+	pcall(function()
+		root.AssemblyLinearVelocity = Vector3.zero
+		if char.PrimaryPart then char:PivotTo(lookCF) else root.CFrame = lookCF end
+	end)
+end
+
+-- ============================================================
+-- PRY REMOTE SYSTEM
+-- ============================================================
+local PryRemote = {}
+local cachedPry = nil
+
+local function pryTypeOf(val)
+	if typeof then
+		local ok, t = pcall(typeof, val)
+		if ok then return t end
+	end
+	return type(val)
+end
+
+local function pryIsBuffer(val)
+	if val == nil then return false end
+	if pryTypeOf(val) == "buffer" then return true end
+	if buffer and buffer.len then
+		local ok, len = pcall(buffer.len, val)
+		return ok and type(len) == "number"
+	end
+	return false
+end
+
+local function pryReadBox(val)
+	if type(val) ~= "table" then return val, nil, false end
+	local s4 = rawget(val, 4)
+	if s4 ~= nil then return s4, 4, true end
+	for k, v in pairs(val) do
+		if v ~= nil then return v, k, true end
+	end
+	return nil, 4, true
+end
+
+local function pryGetUpvalues(fn)
+	if type(fn) ~= "function" then return {} end
+	if getupvalues then
+		local ok, res = pcall(getupvalues, fn)
+		if ok and type(res) == "table" then return res end
+	end
+	if debug and debug.getupvalues then
+		local ok, res = pcall(debug.getupvalues, fn)
+		if ok and type(res) == "table" then return res end
+	end
+	return {}
+end
+
+local function prySafeRequire(mod)
+	if not mod or not mod:IsA("ModuleScript") then return false, nil end
+	local ok, res = pcall(require, mod)
+	if ok then return true, res end
+	if getthreadidentity and setthreadidentity then
+		local okId, oldId = pcall(getthreadidentity)
+		if okId and type(oldId) == "number" and oldId < 7 then
+			pcall(setthreadidentity, 8)
+			local ok2, res2 = pcall(require, mod)
+			pcall(setthreadidentity, oldId)
+			if ok2 then return true, res2 end
+		end
+	end
+	return false, res
+end
+
+local function pryIsU5Table(tbl)
+	if type(tbl) ~= "table" then return false end
+	local seq = pryReadBox(rawget(tbl, 1))
+	local k1 = pryReadBox(rawget(tbl, 3))
+	local k2 = pryReadBox(rawget(tbl, 4))
+	local rem = pryReadBox(rawget(tbl, 13))
+	return type(seq) == "number"
+		and type(rawget(tbl, 2)) == "function"
+		and pryIsBuffer(k1)
+		and pryIsBuffer(k2)
+		and type(rawget(tbl, 5)) == "function"
+		and type(rawget(tbl, 6)) == "function"
+		and type(rawget(tbl, 7)) == "function"
+		and type(rawget(tbl, 8)) == "function"
+		and type(rawget(tbl, 9)) == "function"
+		and pryTypeOf(rem) == "Instance"
+		and rem:IsA("RemoteEvent")
+end
+
+local function pryFindU5(u5Fn)
+	if type(u5Fn) ~= "function" then return nil end
+	local ups = pryGetUpvalues(u5Fn)
+	if pryIsU5Table(ups[31]) then return ups[31] end
+	for _, v in pairs(ups) do
+		if pryIsU5Table(v) then return v end
+	end
+	return nil
+end
+
+local function pryFindTop(pryReq)
+	if type(pryReq) ~= "function" then return nil, nil end
+	local ups = pryGetUpvalues(pryReq)
+	local primary = ups[31]
+	if type(primary) == "table" and type(rawget(primary, 5)) == "function" then
+		local u5 = pryFindU5(rawget(primary, 5))
+		if u5 then return primary, u5 end
+	end
+	for _, v in pairs(ups) do
+		if type(v) == "table" and type(rawget(v, 5)) == "function" then
+			local u5 = pryFindU5(rawget(v, 5))
+			if u5 then return v, u5 end
+		end
+	end
+	return nil, nil
+end
+
+function PryRemote.resolve(force)
+	if not force and cachedPry and cachedPry.u5 and cachedPry.pryMod and cachedPry.pryMod.Parent ~= nil then
+		return cachedPry
+	end
+	local controllers = ReplicatedStorage:FindFirstChild("Controllers")
+	local swordsController = nil
+	if controllers then
+		for _, child in ipairs(controllers:GetChildren()) do
+			if string.match(child.Name, "^SwordsController") then
+				swordsController = child
 				break
 			end
 		end
 	end
-end)
+	local pryMod = swordsController and swordsController:FindFirstChild("PRY")
+	local birMod = swordsController and swordsController:FindFirstChild("BlockInputReport")
+	if not pryMod or not pryMod:IsA("ModuleScript") then return nil end
+	local okReq, pryReq = prySafeRequire(pryMod)
+	if not okReq or type(pryReq) ~= "function" then return nil end
+	local _, u5 = pryFindTop(pryReq)
+	if not u5 then return nil end
 
-local function GetBallPos(ball)
-	if not ball or not ball.Parent then return Vector3.zero end
-	if ball == Tracked_Ball and Real_Ball_Position then
-		return Real_Ball_Position
-	end
-	return ball.Position
-end
-
-local function GetBallVel(ball)
-	if not ball or not ball.Parent then return Vector3.zero end
-	local zoomiesInstance = ball:FindFirstChildOfClass("LinearVelocity") or ball:FindFirstChild("zoomies")
-	if zoomiesInstance then
-		return zoomiesInstance.VectorVelocity or zoomiesInstance.Velocity or Vector3.zero
-	end
-	return ball.AssemblyLinearVelocity or Vector3.zero
-end
-
--- ตรวจจับว่าลูกบอลกำลัง "เล็งเข้าหาเรา" หรือไม่
-local function IsBallAimingAtMe(ball, playingSide, myPos)
-	if not ball or not ball.Parent or not myPos then return false end
-
-	local targetAttr = tostring(ball:GetAttribute("target") or ball:GetAttribute("Target") or "")
-	local bPos = GetBallPos(ball)
-	local bVel = GetBallVel(ball)
-	local speed = bVel.Magnitude
-	local dist = (myPos - bPos).Magnitude
-
-	if playingSide then
-		return targetAttr == LocalPlayer.Name
-	end
-
-	if targetAttr ~= "" and targetAttr ~= LocalPlayer.Name then
-		return false
-	end
-	if targetAttr == LocalPlayer.Name then
-		return true
-	end
-
-	if speed <= 2 then
-		return false
-	end
-	local toMe = myPos - bPos
-	if toMe.Magnitude < 0.01 then return false end
-	local aimDot = bVel.Unit:Dot(toMe.Unit)
-	return aimDot >= (Cfg.TrainingAimDotMin or 0.30) and dist <= (Cfg.TrainingMaxDist or 70)
-end
-
--- แยกดึงบอลตามฝั่ง: Playing ดูบอลจริงใน Balls / Waiting ดูบอลใน TrainingBalls
-local function GetBallsForSide(playingSide)
-	local out = {}
-	local folder = playingSide
-		and Workspace:FindFirstChild("Balls")
-		or (Cfg.AllowTraining and Workspace:FindFirstChild("TrainingBalls") or nil)
-
-	if not folder then return out end
-
-	local myChar = GetChar()
-	local myHRP = GetHRP(myChar)
-	local myPos = myHRP and myHRP.Position
-
-	for _, v in ipairs(folder:GetChildren()) do
-		if v:IsA("BasePart") then
-			v.CanCollide = false
-			if not myPos or IsBallAimingAtMe(v, playingSide, myPos) then
-				table.insert(out, v)
-			end
-		end
-	end
-
-	if myPos and #out > 1 then
-		table.sort(out, function(a, b)
-			local aPos = GetBallPos(a)
-			local bPos = GetBallPos(b)
-			local aVel = GetBallVel(a)
-			local bVel = GetBallVel(b)
-
-			local aToMe = myPos - aPos
-			local bToMe = myPos - bPos
-			local aDot = aVel.Magnitude > 1 and aVel.Unit:Dot(aToMe.Unit) or -1
-			local bDot = bVel.Magnitude > 1 and bVel.Unit:Dot(bToMe.Unit) or -1
-
-			if math.abs(aDot - bDot) > 0.15 then
-				return aDot > bDot
-			end
-			return aToMe.Magnitude < bToMe.Magnitude
-		end)
-	end
-
-	return out
-end
-
-local function GetBall()
-	local char = GetChar()
-	local balls = GetBallsForSide(isInPlayingSide(char))
-	return balls[1]
-end
-
-local function GetCurveData(ball)
-	if Is_Curved_Data[ball] then return Is_Curved_Data[ball] end
-	local data = {
-		LastDot = 1,
-		FlipCount = 0,
-		LastFlipTime = 0,
-		CurveHoldUntil = 0,
+	cachedPry = {
+		pryMod = pryMod, birMod = birMod, u5 = u5,
+		boxSeq = rawget(u5, 1), xorBuf = rawget(u5, 2), boxK1 = rawget(u5, 3), boxK2 = rawget(u5, 4),
+		serializeArgs = rawget(u5, 5), toBase32 = rawget(u5, 6), blake2sMac = rawget(u5, 7),
+		fmtMsg = rawget(u5, 8), randBuf = rawget(u5, 9), reorder = rawget(u5, 10), remoteBox = rawget(u5, 13),
 	}
-	Is_Curved_Data[ball] = data
-
-	data.TargetConn = ball:GetAttributeChangedSignal("target"):Connect(function()
-		local currentTarget = tostring(ball:GetAttribute("target") or ball:GetAttribute("Target") or "")
-		if currentTarget ~= LocalPlayer.Name and not isTrainingBall(ball) then
-			parryLocked[ball] = false
-			lockTime[ball] = 0
-			stallEnterTime[ball] = nil
-			data.FlipCount = 0
-			data.CurveHoldUntil = 0
-		end
-	end)
-	return data
+	return cachedPry
 end
 
-local function IsBallCurving(ball, dist, speed, vel, ballPos, myPos)
-	if not Cfg.AntiCurve then return false end
-	if not ball or not ball.Parent then return false end
-	if isTrainingBall(ball) then return false end
+local cachedBall2Flag = nil
+local lastBall2Check = 0
 
-	local targetName = tostring(ball:GetAttribute("target") or ball:GetAttribute("Target") or "")
-	if targetName ~= LocalPlayer.Name then return false end
-	if speed < 8 or dist < 1 then return false end
-
-	local pingSec = (GetPing() or 30) / 1000
-	local safeCloseDist = math.max(15, speed * (pingSec + 0.085))
-	if dist <= safeCloseDist then
-		return false
-	end
-
-	local toMeVec = myPos - ballPos
-	local ballDir = vel.Unit
-	local dirToMe = toMeVec.Unit
-	local dot = ballDir:Dot(dirToMe)
-
-	if dot < 0.12 then
-		return true
-	end
-
-	local data = GetCurveData(ball)
+local function pryUsesBall2()
 	local now = os.clock()
+	if cachedBall2Flag ~= nil and (now - lastBall2Check) < 2.0 then return cachedBall2Flag end
+	lastBall2Check = now
+	local sharedFolder = ReplicatedStorage:FindFirstChild("Shared")
+	local mod = sharedFolder and sharedFolder:FindFirstChild("UseBall2")
+	if not mod then cachedBall2Flag = false return false end
+	local ok, res = prySafeRequire(mod)
+	if not ok then cachedBall2Flag = false return false end
+	if type(res) == "function" then
+		local okC, flag = pcall(res)
+		cachedBall2Flag = okC and flag == true
+	elseif type(res) == "boolean" then
+		cachedBall2Flag = res
+	elseif type(res) == "table" and type(res.Enabled) == "boolean" then
+		cachedBall2Flag = res.Enabled
+	else
+		cachedBall2Flag = res == true
+	end
+	return cachedBall2Flag
+end
 
-	if dist > 24 then
-		local dotDelta = math.abs(dot - data.LastDot)
-		if dotDelta > 0.16 then
-			if (now - data.LastFlipTime) < 0.20 then
-				data.FlipCount += 1
-			else
-				data.FlipCount = 1
+local function prySyncInputReport(birMod)
+	if not birMod then return end
+	local ok, bir = prySafeRequire(birMod)
+	if not ok or type(bir) ~= "table" then return end
+	if rawget(bir, "_lastSentInputType") ~= nil then return end
+	if type(rawget(bir, "Send")) ~= "function" then return end
+	local arg = isMobile and "Touch" or "Mouse"
+	if type(rawget(bir, "GetLastInputTypeName")) == "function" then
+		local okN, name = pcall(bir.GetLastInputTypeName, bir)
+		if okN and type(name) == "string" and #name > 0 then arg = name end
+	end
+	pcall(function() bir:Send(arg) end)
+end
+
+local function pryPackHeader(reorderFn, nextSeq, ts, mac, ser)
+	if type(reorderFn) == "function" then
+		local packed = table.pack(pcall(reorderFn, nextSeq, ts, mac, ser))
+		if packed[1] == true then
+			local total = (packed.n or #packed) - 1
+			local trimmed = 0
+			for i = total, 1, -1 do
+				if packed[i + 1] ~= nil then trimmed = i break end
 			end
-			data.LastFlipTime = now
-			if data.FlipCount >= 2 then
-				data.CurveHoldUntil = now + 0.10
+			if trimmed > 0 then
+				local out = table.create(trimmed)
+				for i = 1, trimmed do out[i] = packed[i + 1] end
+				return out, trimmed
 			end
 		end
 	end
-	data.LastDot = dot
+	return { nextSeq, mac, ser, ts }, 4
+end
 
-	if now < data.CurveHoldUntil and dist > safeCloseDist then
-		return true
+function PryRemote.fire(curveCF)
+	if not canRemoteFire() then return false end
+
+	local refs = PryRemote.resolve(false)
+	if not refs then return false end
+	local _, seqIdx = pryReadBox(refs.boxSeq)
+	local k1Buf, k1Idx = pryReadBox(refs.boxK1)
+	local k2Buf, k2Idx = pryReadBox(refs.boxK2)
+	local remoteRaw = pryReadBox(refs.remoteBox)
+
+	if type(refs.boxSeq) ~= "table" or not pryIsBuffer(k1Buf) or not pryIsBuffer(k2Buf)
+		or pryTypeOf(remoteRaw) ~= "Instance" or not remoteRaw:IsA("RemoteEvent")
+	then
+		refs = PryRemote.resolve(true)
+		if not refs then return false end
+		_, seqIdx = pryReadBox(refs.boxSeq)
+		k1Buf, k1Idx = pryReadBox(refs.boxK1)
+		k2Buf, k2Idx = pryReadBox(refs.boxK2)
+		remoteRaw = pryReadBox(refs.remoteBox)
+		if not pryIsBuffer(k1Buf) or not pryIsBuffer(k2Buf) or not (pryTypeOf(remoteRaw) == "Instance" and remoteRaw:IsA("RemoteEvent")) then
+			return false
+		end
 	end
 
-	if (ballPos.Y - myPos.Y) > 12 and dot < 0.40 and dist > 22 then
-		return true
+	local cam = Workspace.CurrentCamera
+	local camCF = curveCF or (cam and cam.CFrame) or CFrame.identity
+	local mouseVec
+	if isMobile then
+		local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+		mouseVec = { vp.X * 0.5, vp.Y * 0.5 }
+	else
+		local loc = UserInputService:GetMouseLocation()
+		mouseVec = { loc.X, loc.Y }
 	end
 
+	local payloadArgs, payloadN
+	if pryUsesBall2() then
+		local lookRayCF = camCF
+		if cam then
+			local ray = cam:ScreenPointToRay(mouseVec[1], mouseVec[2], 0)
+			lookRayCF = CFrame.lookAt(ray.Origin, ray.Origin + ray.Direction)
+		end
+		payloadArgs = { camCF, lookRayCF, false }
+		payloadN = 3
+	else
+		local targets = {}
+		if Alive and cam then
+			for _, child in ipairs(Alive:GetChildren()) do
+				if child:IsA("Model") then
+					local hrp = child:FindFirstChild("HumanoidRootPart")
+					if hrp and hrp:IsA("BasePart") then
+						local okSp, sp = pcall(function() return cam:WorldToScreenPoint(hrp.Position) end)
+						if okSp and pryTypeOf(sp) == "Vector3" then
+							targets[child.Name] = sp
+						end
+					end
+				end
+			end
+		end
+		payloadArgs = { 0.5, camCF, targets, mouseVec, false }
+		payloadN = 5
+	end
+
+	local okKey, key32 = pcall(refs.xorBuf, k1Buf, k2Buf)
+	if not okKey or not pryIsBuffer(key32) then return false end
+	local prevSeq = tonumber(rawget(refs.boxSeq, seqIdx or 4)) or 0
+	local nextSeq = prevSeq + 1
+	local ts = math.floor(Workspace:GetServerTimeNow() * 100)
+	local okSer, ser = pcall(refs.serializeArgs, table.unpack(payloadArgs, 1, payloadN))
+	if not okSer or type(ser) ~= "string" then return false end
+	local okMsg, msg = pcall(refs.fmtMsg, nextSeq, ts, "OK", ser)
+	if not okMsg or type(msg) ~= "string" then return false end
+	local okDigest, digest32 = pcall(refs.blake2sMac, key32, msg)
+	if not okDigest or not pryIsBuffer(digest32) then return false end
+	local okMac, mac = pcall(refs.toBase32, digest32)
+	if not okMac or type(mac) ~= "string" then return false end
+	local okRand, r32 = pcall(refs.randBuf, 32)
+	if not okRand or not pryIsBuffer(r32) then return false end
+	local okNewK1, newK1 = pcall(refs.xorBuf, key32, r32)
+	if not okNewK1 or not pryIsBuffer(newK1) then return false end
+
+	local headerArgs, headerCount = pryPackHeader(refs.reorder, nextSeq, ts, mac, ser)
+	local totalCount = headerCount + payloadN
+	local fireArgs = table.create(totalCount)
+	for i = 1, headerCount do fireArgs[i] = headerArgs[i] end
+	for i = 1, payloadN do fireArgs[headerCount + i] = payloadArgs[i] end
+
+	local fireOk = pcall(function()
+		remoteRaw:FireServer(table.unpack(fireArgs, 1, totalCount))
+	end)
+	if fireOk then
+		rawset(refs.boxSeq, seqIdx or 4, nextSeq)
+		rawset(refs.boxK1, k1Idx or 4, newK1)
+		rawset(refs.boxK2, k2Idx or 4, r32)
+		prySyncInputReport(refs.birMod)
+		return true
+	end
 	return false
 end
 
-pcall(function()
-	connect(ReplicatedStorage.Remotes.ParrySuccessAll.OnClientEvent, function(_, b)
-		local char = GetChar()
-		local primary = GetHRP(char)
-		local ball = GetBall()
-		if ball and primary and b ~= primary then
-			local data = GetCurveData(ball)
-			local dist = (primary.Position - GetBallPos(ball)).Magnitude
-			if dist > 24 then
-				data.CurveHoldUntil = math.max(data.CurveHoldUntil, os.clock() + 0.09)
+task.spawn(function() PryRemote.resolve(true) end)
+
+-- ============================================================
+-- BALL & NO-TURN CURVE + TTI ENGINE
+-- ============================================================
+local function getBallVelocityAndSpeed(ball)
+	local zoomies = ball:FindFirstChild("zoomies")
+	if zoomies and typeof(zoomies.VectorVelocity) == "Vector3" then
+		local v = zoomies.VectorVelocity
+		return v, v.Magnitude
+	end
+	if ball:IsA("BasePart") then
+		local v = ball.AssemblyLinearVelocity
+		return v, v.Magnitude
+	end
+	return Vector3.zero, 0
+end
+
+local function getRealBall()
+	local balls = Workspace:FindFirstChild("Balls")
+	if not balls then return nil end
+	for _, ball in ipairs(balls:GetChildren()) do
+		if ball:GetAttribute("realBall") then
+			ball.CanCollide = false
+			return ball
+		end
+	end
+	return nil
+end
+
+local function getAllRealBalls()
+	local list = {}
+	local balls = Workspace:FindFirstChild("Balls")
+	if not balls then return list end
+	for _, ball in ipairs(balls:GetChildren()) do
+		if ball:GetAttribute("realBall") then
+			ball.CanCollide = false
+			table.insert(list, ball)
+		end
+	end
+	return list
+end
+
+local function findTrainingBall()
+	local trainingFolder = Workspace:FindFirstChild("TrainingBalls")
+	if not trainingFolder then return nil end
+	for _, inst in ipairs(trainingFolder:GetChildren()) do
+		if inst:IsA("BasePart") and inst:GetAttribute("realBall") then
+			inst.CanCollide = false
+			return inst
+		end
+	end
+	for _, inst in ipairs(trainingFolder:GetChildren()) do
+		if inst:IsA("BasePart") then
+			inst.CanCollide = false
+			return inst
+		end
+	end
+	return nil
+end
+
+local function getCurrentBallSpeed()
+	local ball = getRealBall() or findTrainingBall()
+	if not ball then return 0 end
+	local _, spd = getBallVelocityAndSpeed(ball)
+	return spd
+end
+
+local function getBestTargetInfo(cam, rootPos)
+	local bestPart = nil
+	local bestScore = math.huge
+	local mouseLoc = (not isMobile) and UserInputService:GetMouseLocation() or nil
+	local screenCenter = cam and Vector2.new(cam.ViewportSize.X * 0.5, cam.ViewportSize.Y * 0.5) or Vector2.zero
+
+	if Alive then
+		for _, entity in ipairs(Alive:GetChildren()) do
+			if entity:IsA("Model") and entity ~= LocalPlayer.Character then
+				local hum = entity:FindFirstChildOfClass("Humanoid")
+				if hum and hum.Health <= 0 then continue end
+				local part = entity.PrimaryPart or entity:FindFirstChild("HumanoidRootPart") or entity:FindFirstChild("Head")
+				if part and part:IsA("BasePart") then
+					local worldDist = (part.Position - rootPos).Magnitude
+					if worldDist <= 280 then
+						local score = worldDist
+						if cam then
+							local sp, onScreen = cam:WorldToScreenPoint(part.Position)
+							if onScreen and sp.Z > 0 then
+								local refPos = mouseLoc or screenCenter
+								local pixelDist = (Vector2.new(sp.X, sp.Y) - refPos).Magnitude
+								score = worldDist * 0.55 + (pixelDist * 0.08)
+							else
+								score = worldDist * 1.4
+							end
+						end
+						if score < bestScore then
+							bestScore = score
+							bestPart = part
+						end
+					end
+				end
 			end
 		end
-	end)
-end)
-
-local function GetModelPos(model)
-	if not model then return nil end
-	local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart")
-	return root and root.Position
-end
-
-local function CalcCurveDir(ball, target)
-	local camera = Workspace.CurrentCamera
-	local char = GetChar()
-	local hrp = GetHRP(char)
-	local currentMode = Cfg.CurveMode or "Camera"
-	local lookV = camera and camera.CFrame.LookVector or Vector3.new(0, 0, -1)
-	local upV = camera and camera.CFrame.UpVector or Vector3.new(0, 1, 0)
-	local rightV = camera and camera.CFrame.RightVector or Vector3.new(1, 0, 0)
-
-	if currentMode == "Camera" then
-		return lookV
-	elseif currentMode == "Left" then
-		return (-rightV * 150000 + (lookV * 0.001)).Unit
-	elseif currentMode == "Right" then
-		return (rightV * 150000 + (lookV * 0.001)).Unit
-	elseif currentMode == "Up" then
-		return (upV * 85000 + (lookV * 0.001)).Unit
-	elseif currentMode == "Down" then
-		return (-upV * 85000 + (lookV * 0.001)).Unit
-	elseif currentMode == "Straight" then
-		return hrp and hrp.CFrame.LookVector.Unit or lookV
-	elseif currentMode == "Random" then
-		local spread = Vector3.new(math.random(-50000, 50000), math.random(-25000, 75000), math.random(-50000, 50000))
-		return (lookV * 200000 + spread).Unit
-	elseif currentMode == "Super Curve Random" then
-		local choices = { -rightV * 450000, rightV * 450000, upV * 250000, -upV * 250000 }
-		return (choices[math.random(1, #choices)] + (lookV * 0.001)).Unit
 	end
 
-	return lookV
+	if bestPart then
+		local vel = bestPart.AssemblyLinearVelocity
+		local flatVel = Vector3.new(vel.X, 0, vel.Z)
+		local dist = (bestPart.Position - rootPos).Magnitude
+		local leadTime = math.clamp(dist / 170, 0.02, 0.2)
+		return bestPart.Position + (flatVel * leadTime), dist, true
+	end
+
+	local fallbackPos = rootPos + ((cam and cam.CFrame.LookVector) or Vector3.zAxis) * 100
+	return fallbackPos, (fallbackPos - rootPos).Magnitude, false
 end
 
-local function ComputeAimCFAndScreen(ball)
+local function computeCurveCFrame(activeBallSpeed)
 	local cam = Workspace.CurrentCamera
-	if not cam then return nil, {}, { 0, 0 } end
+	local root = getCharacterRoot(LocalPlayer.Character)
+	local rootPos = root and root.Position or (cam and cam.CFrame.Position) or Vector3.zero
+	local originPos = rootPos
+	local camLook = (cam and cam.CFrame.LookVector) or (root and root.CFrame.LookVector) or Vector3.zAxis
 
-	local char = GetChar()
-	local hrp = GetHRP(char)
-	local target = nil
-	if Cfg.ClashTarget then
-		local alive = Workspace:FindFirstChild("Alive")
-		if alive and hrp then
-			local best, bestD = nil, math.huge
-			for _, m in ipairs(alive:GetChildren()) do
-				if m:IsA("Model") and m ~= char then
-					local p = GetModelPos(m)
-					if p then
-						local d = (hrp.Position - p).Magnitude
-						if d < bestD then bestD = d; best = m end
-					end
-				end
-			end
-			target = best
-		end
+	local targetPos, targetDist, hasTarget = getBestTargetInfo(cam, rootPos)
+	local baseDir = hasTarget and (targetPos - originPos) or camLook
+	if baseDir.Magnitude < 1e-3 then baseDir = camLook end
+	baseDir = baseDir.Unit
+
+	local ballSpeed = tonumber(activeBallSpeed)
+	if not ballSpeed or ballSpeed <= 0 then
+		ballSpeed = getCurrentBallSpeed()
 	end
 
-	local dirVec = CalcCurveDir(ball, target)
-	if dirVec.Magnitude < 1e-4 then
-		dirVec = cam.CFrame.LookVector
+	local slowThreshold = tonumber(ParryConfig.SlowBallSpeedThreshold) or 85
+	if (not ParryConfig.AutoCurveEnabled) or (ballSpeed < slowThreshold) then
+		local jitter = Vector3.new(
+			rng:NextNumber(-0.03, 0.03),
+			rng:NextNumber(-0.015, 0.03),
+			rng:NextNumber(-0.03, 0.03)
+		)
+		local straightDir = (baseDir + jitter).Unit
+		return CFrame.lookAt(originPos, originPos + straightDir * math.clamp(targetDist + 20, 40, 220))
+	end
+
+	if ballSpeed >= (ParryConfig.SnapWhenBallSpeedOver or 450) or targetDist <= (ParryConfig.SnapWhenDistUnder or 22) then
+		return CFrame.lookAt(originPos, originPos + baseDir * math.clamp(targetDist + 20, 40, 220))
+	end
+
+	local flatDir = Vector3.new(baseDir.X, 0, baseDir.Z)
+	if flatDir.Magnitude < 1e-3 then flatDir = Vector3.new(camLook.X, 0, camLook.Z) end
+	if flatDir.Magnitude < 1e-3 then flatDir = Vector3.zAxis else flatDir = flatDir.Unit end
+
+	local rightVec = Vector3.yAxis:Cross(flatDir)
+	if rightVec.Magnitude < 1e-3 then rightVec = Vector3.xAxis else rightVec = rightVec.Unit end
+
+	local j = ParryConfig.CurveJitter or 0.28
+	local sideAmt = rng:NextNumber(0.35, 0.95) * ((ParryConfig.CurveSideAngle or 0.58) / 0.58)
+	local liftAmt = rng:NextNumber(0.45, 1.15) * ((ParryConfig.CurveLiftAngle or 0.86) / 0.86)
+	local modeRoll = rng:NextInteger(1, 6)
+
+	local finalDir = flatDir
+	if modeRoll == 1 then
+		finalDir = (flatDir + rightVec * sideAmt + Vector3.new(0, liftAmt * 0.45, 0)).Unit
+	elseif modeRoll == 2 then
+		finalDir = (flatDir - rightVec * sideAmt + Vector3.new(0, liftAmt * 0.45, 0)).Unit
+	elseif modeRoll == 3 then
+		local backSign = (rng:NextInteger(0, 1) == 0) and -1 or 1
+		finalDir = (-flatDir + rightVec * (rng:NextNumber(0.08, 0.32) * backSign) + Vector3.new(0, liftAmt * 0.3, 0)).Unit
+	elseif modeRoll == 4 then
+		finalDir = (flatDir + rightVec * rng:NextNumber(-0.08, 0.08)).Unit
+	elseif modeRoll == 5 then
+		finalDir = (flatDir + Vector3.new(0, liftAmt, 0) + rightVec * rng:NextNumber(-j, j)).Unit
 	else
-		dirVec = dirVec.Unit
+		local s = (rng:NextInteger(0, 1) == 0) and -1 or 1
+		finalDir = (flatDir + rightVec * (sideAmt * 0.75 * s) + Vector3.new(0, liftAmt * 0.85, 0)).Unit
 	end
 
-	local finalCF = CFrame.lookAt(cam.CFrame.Position, cam.CFrame.Position + dirVec)
-	local targetsMap = {}
-	local alive = Workspace:FindFirstChild("Alive")
-	if alive then
-		for _, character in ipairs(alive:GetChildren()) do
-			if character:IsA("Model") then
-				local pPos = GetModelPos(character)
-				if pPos then
-					local sp, onScreen = cam:WorldToScreenPoint(pPos)
-					if onScreen and sp.Z > 0 then
-						targetsMap[character.Name] = Vector3.new(sp.X, sp.Y, sp.Z)
-					end
-				end
-			end
-		end
-	end
-
-	local aimPoint = { cam.ViewportSize.X * 0.5, cam.ViewportSize.Y * 0.5 }
-	pcall(function()
-		local li = UserInputService:GetLastInputType()
-		if li == Enum.UserInputType.MouseButton1 or li == Enum.UserInputType.MouseButton2 or li == Enum.UserInputType.MouseMovement then
-			if Mouse then
-				aimPoint = { Mouse.X, Mouse.Y }
-			end
-		end
-	end)
-
-	return finalCF, targetsMap, aimPoint
+	return CFrame.lookAt(originPos, originPos + finalDir * 140)
 end
 
-local function FireParry(ball)
-	local finalCF, targetsMap, aimPoint = ComputeAimCFAndScreen(ball)
-	if not finalCF then return false end
+local function getPingMs()
+	local ping = 50
+	pcall(function() ping = tonumber(Stats.Network.ServerStatsItem["Data Ping"]:GetValue()) or 50 end)
+	return math.clamp(ping, 1, 500)
+end
 
-	if sendParry then
-		local ok, sent = pcall(sendParry, finalCF, targetsMap, aimPoint, 0.5)
-		if ok and sent then
-			StatusText = isTrainingBall(ball) and ("Train #" .. tostring(ball.Name)) or "PRY Sent"
+local function isBallCurved()
+	local ball = getRealBall()
+	if not ball then return false end
+	local zoomies = ball:FindFirstChild("zoomies")
+	if not zoomies then return false end
+	local velocity = zoomies.VectorVelocity
+	local speed = velocity.Magnitude
+	if speed < 1 then return false end
+	local char = LocalPlayer.Character
+	local root = getCharacterRoot(char)
+	if not root then return false end
+
+	local pos = root.Position
+	local dir = (pos - ball.Position).Unit
+	local dot = dir:Dot(velocity.Unit)
+	local ping = getPingMs() / 1000
+	local dist = (pos - ball.Position).Magnitude
+	local reachTime = dist / speed - ping
+	local dotThreshold = math.clamp(0.55 - (ping * 0.75), -1, 0.45)
+	local distThreshold = 15 - math.min(dist / 1000, 15) + math.min(speed / 100, 45)
+	local radians = math.asin(math.clamp(dot, -1, 1))
+
+	State.lerpRadians = State.lerpRadians + (radians - State.lerpRadians) * 0.85
+	if State.lerpRadians < 0.016 then State.lastWarping = tick() end
+	if dist < (distThreshold * 0.85) then return false end
+	if (tick() - State.lastWarping) < (reachTime / 1.4) then return true end
+	if (tick() - State.curving) < (reachTime / 1.1) then return true end
+	return dot < dotThreshold
+end
+
+local function pressKeyFallback()
+	if not canRemoteFire() then return false end
+	if isMobile then
+		local cam = Workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize
+		if vp then
+			VirtualInputManager:SendTouchEvent(10, 0, vp.X * 0.5, vp.Y * 0.5)
+			VirtualInputManager:SendTouchEvent(10, 2, vp.X * 0.5, vp.Y * 0.5)
 			return true
 		end
 	end
-
-	pcall(function()
-		if mouse1click then
-			mouse1click()
-		end
-	end)
-	StatusText = "Click Sent"
+	VirtualInputManager:SendKeyEvent(true, ParryConfig.BlockKey, false, game)
+	VirtualInputManager:SendKeyEvent(false, ParryConfig.BlockKey, false, game)
 	return true
 end
 
--- ================================================================
--- TIMING FORMULAS & DETECTION HOOKS
--- ================================================================
-local function ParryNormal(distance, speed, ping_ms, playingSide)
-	local acc = GetAutoAccuracy(speed, ping_ms, playingSide)
-	local endPosition   = 101 - math.clamp(acc, 1, 100)
-	local maximumValue  = math.clamp((endPosition - 1) / 99, 0, 1)
-	local openError     = math.clamp(ping_ms / 10, 10, 16.7)
-	local step          = math.clamp(ping_ms / 1000 * 0.5 - 0.05, 0, 0.04)
-	local clampedY      = math.clamp(Cfg.ParryRange or 0, 0, 10)
+local function fireParryAction(customCF, ballSpeed, skipAnim)
+	if not canRemoteFire() then return false end
+	local now = os.clock()
+	local minGap = tonumber(ParryConfig.ParryMinInterval) or 0
+	if minGap > 0 and (now - (State.lastParryClock or 0)) < minGap then return false end
+	State.lastParryClock = now
+	State.lastParryAttemptClock = now
 
-	local newDenom  = 2.4 + math.clamp(speed - 9.5, 0, 990.5) * 0.002
-	local center    = speed / newDenom * (0.75 + maximumValue * 0.43)
-	local isInside  = center <= 9.5
-	local clampedX  = isInside
-		and math.min(openError, speed * (ping_ms / 1000))
-		or  openError + math.min(speed * step, 30)
-	local zone = clampedX + math.max(center, 9.5) + clampedY
-
-	if endPosition > 70 then
-		local maxLen      = math.clamp((endPosition - 44) / 30, 0, 1)
-		local index35     = maxLen * maxLen * (3 - 2 * maxLen)
-		local index37     = (isInside and math.min(openError, speed * (ping_ms / 1000)) or openError) + math.max(speed / newDenom * (0.75 + maximumValue * 0.2), 9.5)
-		local index38     = openError + speed / newDenom * (1.4 + maximumValue * 0.2)
-		local clampedDist = math.clamp((speed - 1000) / 800, 0, 1)
-		local index39     = index38 + math.max(index37 - index38, 0) * clampedDist
-		zone = zone + (index39 + (index37 - index39) * 0 - zone) * index35
+	if not skipAnim then
+		task.spawn(playGrabParryAnimation)
 	end
 
-	return distance <= zone
+	local curveCF = customCF or computeCurveCFrame(ballSpeed)
+	local mode = ParryConfig.ParryMode
+	local fired = false
+	if mode == "Remote" or mode == "Both" then fired = PryRemote.fire(curveCF) or fired end
+	if mode == "Keypress" or mode == "Both" then fired = pressKeyFallback() or fired end
+	if not fired and mode == "Remote" then fired = pressKeyFallback() end
+	return fired
 end
 
-local function ParryPro(distance, speed, ping_ms, playingSide)
-	local acc = GetAutoAccuracy(speed, ping_ms, playingSide)
-	local SDM = (acc <= 50)
-		and (0.8 + (acc - 1) * 0.024747474747474751)
-		or  (0.8 + (acc - 1) * 0.0030303030303030303)
-	local zone = math.clamp(ping_ms / 10, 10, 16) + speed / (2.3497562749127492 + math.clamp(speed, 0, 425) * 0.002) * SDM
-	zone = zone + (Cfg.ParryRange or 0)
-	return distance <= zone
-end
-
-local function ParryAdvance(distance, speed, ping_ms, playingSide)
-	local acc = GetAutoAccuracy(speed, ping_ms, playingSide)
-	local cap = math.min(math.max(speed - 9.5, 0), 650)
-	local div = (2.4 + cap * 0.002) * (0.7 + (acc - 1) * (0.9 / 99))
-	local zone = math.clamp(ping_ms / 10, 6, 18) + math.max(speed / div, 9.5)
-	if speed >= 450 then
-		zone = zone + (speed / 500) * math.clamp(ping_ms / 10, 4, 12)
-	end
-	zone = zone + (Cfg.ParryRange or 0)
-	return distance <= math.max(15, zone)
-end
-
-pcall(function()
-	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-	if not remotes then return end
-
-	if remotes:FindFirstChild("VisualCD") then
-		connect(remotes.VisualCD.OnClientEvent, function(block, active, duration)
-			if not Running then return end
-			local ball = GetBall()
-			if not ball then return end
-			local cooldownp = math.max(0.05, (Cfg.cooldowng or 5) * 0.01)
-
-			if block == true and active == true then
-				if activeParryTasks[ball] then
-					pcall(function() task.cancel(activeParryTasks[ball]) end)
-					activeParryTasks[ball] = nil
-				end
-				parryLocked[ball] = true
-				lockTime[ball] = os.clock()
-			elseif block == true and active == nil and duration == nil then
-				if activeParryTasks[ball] then
-					pcall(function() task.cancel(activeParryTasks[ball]) end)
-					activeParryTasks[ball] = nil
-				end
-				activeParryTasks[ball] = task.delay(cooldownp, function()
-					if Running and ball and ball.Parent then
-						parryLocked[ball] = false
-						lockTime[ball] = 0
-					end
-					activeParryTasks[ball] = nil
-				end)
-			end
-		end)
-	end
-
-	if remotes:FindFirstChild("InfinityBall") then
-		connect(remotes.InfinityBall.OnClientEvent, function(Ball, Status)
-			Det_State.Infinity_Active = (Status == true)
-			if Ball then parryLocked[Ball] = (Status == true) end
-		end)
-	end
-
-	if remotes:FindFirstChild("DeathBall") then
-		connect(remotes.DeathBall.OnClientEvent, function(Ball, Status)
-			Det_State.DeathSlash_Active = (Status == true)
-			if Ball then parryLocked[Ball] = (Status == true) end
-		end)
-	end
-
-	if remotes:FindFirstChild("PlrPulled") then
-		connect(remotes.PlrPulled.OnClientEvent, function(A, B)
-			Det_State.Pull_Active = (type(A) == "boolean" and A) or (type(B) == "boolean" and B) or true
-			local b = GetBall()
-			if b then
-				parryLocked[b] = true
-				task.delay(0.65, function()
-					Det_State.Pull_Active = false
-					if b and b.Parent then parryLocked[b] = false; lockTime[b] = 0 end
-				end)
-			end
-		end)
-	end
-end)
-
-local charAttrConn = nil
-local function hookChar(char)
-	if charAttrConn then
-		pcall(function() charAttrConn:Disconnect() end)
-		charAttrConn = nil
-	end
-	Det_State.Forcefield_Active = char and (char:GetAttribute("PassiveLock_ForceField") == true) or false
-	if char then
-		charAttrConn = connect(char.AttributeChanged, function(attr)
-			if attr == "PassiveLock_ForceField" then
-				Det_State.Forcefield_Active = (char:GetAttribute("PassiveLock_ForceField") == true)
-			end
-		end)
-	end
-end
-
-connect(LocalPlayer.CharacterAdded, hookChar)
-if LocalPlayer.Character then
-	hookChar(LocalPlayer.Character)
-end
-
--- ================================================================
--- MAIN AUTO PARRY LOOP
--- ================================================================
-local _parryConn = nil
-
-local function StartParryLoop()
-	if _parryConn then _parryConn:Disconnect(); _parryConn = nil end
-
-	local function step()
-		if not Running or not Cfg.AutoParry then
-			StatusText = Cfg.AutoParry and "Stopped" or "OFF"
-			return
-		end
-
-		local char = GetChar()
-		local hrp = GetHRP(char)
-		local hum = GetHum(char)
-		if not hrp or not hum or hum.Health <= 0 then
-			StatusText = "No Char"
-			return
-		end
-
-		local now = os.clock()
-		local playingSide = isInPlayingSide(char)
-		local balls = GetBallsForSide(playingSide)
-		if #balls == 0 then
-			trainingLockedBall = nil
-			StatusText = playingSide and "Waiting Target" or "No Aim Ball"
-			return
-		end
-
-		local myPos = hrp.Position
-		local ball = nil
-
-		if playingSide then
-			ball = balls[1]
-		else
-			if trainingLockedBall and trainingLockedBall.Parent and now < trainingLockUntil and IsBallAimingAtMe(trainingLockedBall, false, myPos) then
-				ball = trainingLockedBall
-			else
-				ball = balls[1]
-				trainingLockedBall = ball
-				trainingLockUntil = now + 0.55
-			end
-		end
-
-		if not ball or not IsBallAimingAtMe(ball, playingSide, myPos) then
-			StatusText = "Waiting Target"
-			return
-		end
-
-		local target = tostring(ball:GetAttribute("target") or ball:GetAttribute("Target") or "")
-		local trainingMode = not playingSide or isTrainingBall(ball)
-
-		local ballPos = GetBallPos(ball)
-		local vel = GetBallVel(ball)
-		local rawSpeed = vel.Magnitude
-		local ping = GetPing()
-		local speedProfile = GetSideSpeedProfile(rawSpeed, ping, playingSide)
-		local speed = speedProfile.effectiveSpeed
-		local dist = (myPos - ballPos).Magnitude
-		local tti = dist / math.max(speed, 1)
-
-		local prevDist = lastDistToBall[ball]
-		lastDistToBall[ball] = dist
-
-		-- วง Stall แปรผันตามความเร็วบอลและฝั่ง รันรัวเมื่ออยู่ในวงนานเกิน 0.5 วิ
-		local stallRadius = GetStallCircleRadius(speed, ping, playingSide)
-		local isStallingInCircle = false
-		if Cfg.StallSpam and dist <= stallRadius then
-			if not stallEnterTime[ball] then
-				stallEnterTime[ball] = now
-			elseif (now - stallEnterTime[ball]) > (Cfg.StallThreshold or 0.50) then
-				isStallingInCircle = true
-			end
-		else
-			stallEnterTime[ball] = nil
-		end
-
-		if Cfg.CooldownProtection and not isStallingInCircle and not trainingMode then
-			for targetedBall, lockedTimestamp in pairs(lockTime) do
-				local curTarget = targetedBall and targetedBall.Parent and tostring(targetedBall:GetAttribute("target") or targetedBall:GetAttribute("Target") or "")
-				if parryLocked[targetedBall] == true then
-					if (curTarget ~= "" and curTarget ~= LocalPlayer.Name) or (lockedTimestamp and lockedTimestamp > 0 and (now - lockedTimestamp) > 0.60) then
-						parryLocked[targetedBall] = false
-						lockTime[targetedBall] = 0
-						lastHitTick[targetedBall] = 0
-					end
-				end
-			end
-		end
-
-		if parryLocked[ball] == true and prevDist and dist > (prevDist + 2.5) and (now - (lockTime[ball] or 0)) > 0.12 then
-			parryLocked[ball] = false
-			lockTime[ball] = 0
-		end
-
-		-- ค้างอยู่ในวงความเร็วบอลนานเกิน 0.5 วิ -> ยิงรีโมตรัวๆ แบบ 0s
-		if isStallingInCircle then
-			parryLocked[ball] = false
-			if (now - lastParryTime) >= 0.01 then
-				lastHitTick[ball] = now
-				lastParryTime = now
-				FireParry(ball)
-				StatusText = string.format("STALL 0s R:%.1f", stallRadius)
-			end
-			return
-		end
-
-		if parryLocked[ball] == true then
-			StatusText = "Locked"
-			return
-		end
-
-		if char:GetAttribute("IS_EVENT_SINGULARITY") == true then
-			LastSingularityActiveTime = now
-		end
-		if (now - LastSingularityActiveTime) <= 0.1 and dist <= 12 and speed <= 8 then
-			return
-		end
-
-		if not trainingMode and (
-			(Cfg.InfinityDet and Det_State.Infinity_Active)
-			or (Cfg.ForcefieldDet and Det_State.Forcefield_Active)
-			or (Cfg.DeathSlashDet and Det_State.DeathSlash_Active)
-		) then
-			StatusText = "Skill Guard"
-			return
-		end
-
-		local isDribble = false
-		if Cfg.DribbleDet and not trainingMode then
-			local fromAttr = tostring(ball:GetAttribute("from") or "")
-			if fromAttr == LocalPlayer.Name then
-				isDribble = true
-				if not Cfg.ParryOnDribble then
-					StatusText = "Dribble Skip"
-					return
-				end
-			end
-		end
-
-		if Cfg.BackwardAntiCurve and not isDribble and not trainingMode and speed > 8 and dist > 14 then
-			local toMe = (myPos - ballPos).Unit
-			if vel.Unit:Dot(toMe) < -0.25 then
-				return
-			end
-		end
-
-		local curving = IsBallCurving(ball, dist, speed, vel, ballPos, myPos)
-		if curving then
-			StatusText = "Anti-Curve"
-			return
-		end
-
-		local trigger = false
-
-		if speed >= 795 and Cfg.ProtectionFastBall then
-			local pingThresh = math.clamp(ping, 5, 17)
-			local skyBuf = vel.Y < -5 and math.max(math.abs(vel.Y) * 0.42, 12) or 0
-			local uScale = (Cfg.DistanceTiming or 100) / 100
-			local direction = (myPos - ballPos).Unit
-			local dotProduct = direction:Dot(vel.Unit)
-
-			if (dist <= ((pingThresh + math.max(speed / (2.4 + math.min(math.max(speed - 9.5, 0), 650) * 0.002), 9.5)) * uScale * 1.18) + skyBuf or tti <= 0.07)
-				and (dotProduct > 0.30 or dist <= 36 + skyBuf)
-			then
-				trigger = true
-			end
-		end
-
-		if not trigger then
-			if trainingMode then
-				local trainZone = GetTrainingHitZone(speed, ping)
-				if dist <= trainZone or (tti <= 0.065 and dist <= (Cfg.TrainingMaxZone or 16.5)) then
-					trigger = true
-				end
-			elseif dist <= speedProfile.nearDist then
-				trigger = true
-			elseif Cfg.ParryMode == "Normal" then
-				trigger = ParryNormal(dist, speed, ping, playingSide)
-			elseif Cfg.ParryMode == "Pro" then
-				trigger = ParryPro(dist, speed, ping, playingSide)
-			elseif Cfg.ParryMode == "Advance" then
-				trigger = ParryAdvance(dist, speed, ping, playingSide)
-			end
-		end
-
-		local tornado = Workspace:FindFirstChild("Runtime") and Workspace.Runtime:FindFirstChild("Tornado")
-		local tornadoTime = tornado and (tornado:GetAttribute("TornadoTime") or 1)
-		local isAerodynamic = ball:GetAttribute("AerodynamicTime") or 0
-
-		if not trainingMode and LastFrameTarget[ball] == LocalPlayer.Name and tornado and (now - isAerodynamic) < (tornadoTime + 0.314159) then
-			trigger = false
-			if not activeParryTasks[ball] then
-				parryLocked[ball] = true
-				activeParryTasks[ball] = task.delay(0.11, function()
-					activeParryTasks[ball] = nil
-					if Running and ball and ball.Parent and tostring(ball:GetAttribute("target") or "") == LocalPlayer.Name then
-						parryLocked[ball] = false
-						FireParry(ball)
-					end
-				end)
-			end
-		end
-
-		LastFrameTarget[ball] = target
-
-		if trigger then
-			local ballLastFire = lastHitTick[ball] or 0
-			local minGap = trainingMode
-				and (Cfg.TrainingMinGap or 0.24)
-				or math.max(tonumber(Cfg.MinParryGap) or 0.14, (Cfg.cooldowng or 5) * 0.015)
-
-			if (now - lastParryTime) >= 0.05 and (now - ballLastFire) >= minGap then
-				parryLocked[ball] = true
-				lockTime[ball] = now
-				lastHitTick[ball] = now
-				lastParryTime = now
-				FireParry(ball)
-			end
-		else
-			StatusText = string.format("%s #%s %.0f", trainingMode and "Train" or "Play", tostring(ball.Name), dist)
-		end
-	end
-
-	if Cfg.ParryLoop == "PreRender" then
-		_parryConn = connect(RunService.PreRender, step)
-	elseif Cfg.ParryLoop == "Heartbeat" then
-		_parryConn = connect(RunService.Heartbeat, step)
-	else
-		_parryConn = connect(RunService.PreSimulation, step)
-	end
-end
-
-connect(RunService.Heartbeat, function()
-	if not Running or not Cfg.AutoParry then return end
-	local ball = GetBall()
-	if not ball or not ball.Parent then return end
-
-	local char = GetChar()
-	local trainingMode = not isInPlayingSide(char) or isTrainingBall(ball)
-	if trainingMode then return end
-
-	local targetAttr = ball:GetAttribute("target") or ball:GetAttribute("Target")
-	local isTargetingMe = (tostring(targetAttr or "") == LocalPlayer.Name)
-	local tornado = Workspace:FindFirstChild("Runtime") and Workspace.Runtime:FindFirstChild("Tornado")
-	local tornadoTime = tornado and (tornado:GetAttribute("TornadoTime") or 1)
-	local isAerodynamic = ball:GetAttribute("AerodynamicTime") or 0
-
-	if isTargetingMe and tornado and (os.clock() - isAerodynamic) < (tornadoTime + 0.314159) then
-		parryLocked[ball] = true
-		Tornado_Time = isAerodynamic
-		local hrp = GetHRP(GetChar())
-		if hrp then
-			local dist = (hrp.Position - ball.Position).Magnitude
-			local vel = GetBallVel(ball)
-			if (dist <= 15.0 or (vel.Magnitude > 0 and dist / vel.Magnitude <= 0.055)) and (os.clock() - lastParryTime) >= 0.12 then
-				parryLocked[ball] = false
-				lastParryTime = os.clock()
-				lastHitTick[ball] = lastParryTime
-				FireParry(ball)
-			end
-		end
-	elseif Tornado_Time then
-		parryLocked[ball] = false
-		lockTime[ball] = 0
-		Tornado_Time = nil
-	end
-end)
-
--- ================================================================
--- MINIMAL 2-BUTTON DARK UI
--- ================================================================
-local function buildUI()
-	local parentGui = CoreGui
+local function fireEmergencyAbility()
+	if not canRemoteFire() or shouldPauseAutoParryForSelfFury() then return false end
+	local now = os.clock()
+	if (now - (State.lastCooldownAbilityClock or 0)) < (ParryConfig.CooldownAbilityDebounce or 0.22) then return false end
+	State.lastCooldownAbilityClock = now
+	local used = false
 	pcall(function()
-		if typeof(gethui) == "function" then
-			parentGui = gethui()
+		local abRemote = ReplicatedStorage:FindFirstChild("Remotes") and ReplicatedStorage.Remotes:FindFirstChild("AbilityButtonPress")
+		if abRemote then
+			if abRemote:IsA("RemoteEvent") then abRemote:FireServer(); used = true
+			elseif abRemote:IsA("BindableEvent") then abRemote:Fire(); used = true end
 		end
 	end)
+	if not used then
+		pcall(function()
+			local key = ParryConfig.CooldownAbilityKey or Enum.KeyCode.Q
+			VirtualInputManager:SendKeyEvent(true, key, false, game)
+			task.delay(0.02, function() pcall(function() VirtualInputManager:SendKeyEvent(false, key, false, game) end) end)
+			used = true
+		end)
+	end
+	return used
+end
 
-	local existing = parentGui:FindFirstChild("KaimookAutoParryUI")
-	if existing then existing:Destroy() end
+local function runCooldownProtection(ball, distance, parryAccuracy)
+	if not ParryConfig.CooldownProtectionEnabled or not canRemoteFire() or shouldPauseAutoParryForSelfFury() then return false end
+	if not ball or ball:GetAttribute("target") ~= LocalPlayer.Name then return false end
+	local _, speed = getBallVelocityAndSpeed(ball)
+	local tti = speed > 1 and (distance / speed) or math.huge
+	local closeDist = math.max(ParryConfig.PanicCloseDistance or 23.0, (parryAccuracy or 0) * 0.85)
+	if not ((distance <= closeDist) or (tti <= (ParryConfig.MaxImpactTimeSec or 0.24))) then return false end
+	if isBlockInCooldown() or State.waitingCooldownRecover or os.clock() <= (State.parryExhaustedUntil or 0) then
+		return fireEmergencyAbility()
+	end
+	return false
+end
 
-	local gui = Instance.new("ScreenGui")
-	gui.Name = "KaimookAutoParryUI"
-	gui.ResetOnSpawn = false
-	gui.Parent = parentGui
+-- ============================================================
+-- PRE-CLICK & ANTI-DRIBBLE
+-- ============================================================
+local function runPreClickCheck(root)
+	if not ParryConfig.PreClickEnabled or not canRemoteFire() or shouldPauseAutoParryForSelfFury() then return end
+	local now = os.clock()
+	if (now - (State.lastPreClickClock or 0)) < (ParryConfig.PreClickCooldown or 0.10) then return end
 
-	local main = Instance.new("Frame")
-	main.Size = UDim2.fromOffset(230, 134)
-	main.Position = UDim2.new(0, 18, 0.5, -67)
-	main.BackgroundColor3 = Color3.fromRGB(15, 15, 17)
-	main.BorderSizePixel = 0
-	main.Active = true
-	main.Draggable = true
-	main.Parent = gui
-	Instance.new("UICorner", main).CornerRadius = UDim.new(0, 8)
-
-	local stroke = Instance.new("UIStroke", main)
-	stroke.Color = Color3.fromRGB(45, 45, 50)
-	stroke.Thickness = 1
-
-	local title = Instance.new("TextLabel")
-	title.Size = UDim2.new(1, -48, 0, 22)
-	title.Position = UDim2.fromOffset(10, 5)
-	title.BackgroundTransparency = 1
-	title.Text = "ᵏᵃⁱᵐᵒᵒᵏ ᵉˣᵉ"
-	title.TextColor3 = Color3.fromRGB(250, 250, 250)
-	title.Font = Enum.Font.GothamBold
-	title.TextSize = 12
-	title.TextXAlignment = Enum.TextXAlignment.Left
-	title.Parent = main
-
-	local closeBtn = Instance.new("TextButton")
-	closeBtn.Size = UDim2.fromOffset(20, 20)
-	closeBtn.Position = UDim2.new(1, -28, 0, 6)
-	closeBtn.BackgroundColor3 = Color3.fromRGB(27, 27, 30)
-	closeBtn.Text = "×"
-	closeBtn.TextColor3 = Color3.fromRGB(240, 240, 242)
-	closeBtn.Font = Enum.Font.GothamBold
-	closeBtn.TextSize = 13
-	closeBtn.BorderSizePixel = 0
-	closeBtn.Parent = main
-	Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 5)
-
-	local statusLbl = Instance.new("TextLabel")
-	statusLbl.Size = UDim2.new(1, -20, 0, 14)
-	statusLbl.Position = UDim2.fromOffset(10, 27)
-	statusLbl.BackgroundTransparency = 1
-	statusLbl.Text = "Status: Ready | Ping: 0ms"
-	statusLbl.TextColor3 = Color3.fromRGB(165, 165, 172)
-	statusLbl.Font = Enum.Font.Gotham
-	statusLbl.TextSize = 10
-	statusLbl.TextXAlignment = Enum.TextXAlignment.Left
-	statusLbl.Parent = main
-
-	local toggleBtn = Instance.new("TextButton")
-	toggleBtn.Size = UDim2.new(1, -20, 0, 32)
-	toggleBtn.Position = UDim2.fromOffset(10, 48)
-	toggleBtn.BackgroundColor3 = Color3.fromRGB(75, 130, 220)
-	toggleBtn.Text = "Auto Parry: ON"
-	toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-	toggleBtn.Font = Enum.Font.GothamBold
-	toggleBtn.TextSize = 11
-	toggleBtn.BorderSizePixel = 0
-	toggleBtn.Parent = main
-	Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 6)
-
-	local stallBtn = Instance.new("TextButton")
-	stallBtn.Size = UDim2.new(1, -20, 0, 32)
-	stallBtn.Position = UDim2.fromOffset(10, 88)
-	stallBtn.BackgroundColor3 = Color3.fromRGB(27, 27, 30)
-	stallBtn.Text = "Stall Spam (0s): ON"
-	stallBtn.TextColor3 = Color3.fromRGB(140, 215, 255)
-	stallBtn.Font = Enum.Font.GothamBold
-	stallBtn.TextSize = 11
-	stallBtn.BorderSizePixel = 0
-	stallBtn.Parent = main
-	Instance.new("UICorner", stallBtn).CornerRadius = UDim.new(0, 6)
-
-	toggleBtn.MouseButton1Click:Connect(function()
-		Cfg.AutoParry = not Cfg.AutoParry
-		toggleBtn.Text = Cfg.AutoParry and "Auto Parry: ON" or "Auto Parry: OFF"
-		toggleBtn.BackgroundColor3 = Cfg.AutoParry and Color3.fromRGB(75, 130, 220) or Color3.fromRGB(45, 45, 50)
-		StartParryLoop()
-	end)
-
-	stallBtn.MouseButton1Click:Connect(function()
-		Cfg.StallSpam = not Cfg.StallSpam
-		stallBtn.Text = Cfg.StallSpam and "Stall Spam (0s): ON" or "Stall Spam (0s): OFF"
-		stallBtn.TextColor3 = Cfg.StallSpam and Color3.fromRGB(140, 215, 255) or Color3.fromRGB(165, 165, 172)
-	end)
-
-	closeBtn.MouseButton1Click:Connect(function()
-		if _G.KAIMOOK_AUTOPARRY_UNLOAD then
-			pcall(_G.KAIMOOK_AUTOPARRY_UNLOAD)
+	local nearPlayer = false
+	for _, item in ipairs(refreshAliveTargets()) do
+		if item.part and (item.part.Position - root.Position).Magnitude <= (ParryConfig.PreClickPlayerRadius or 28) then
+			nearPlayer = true
+			break
 		end
+	end
+	if not nearPlayer then return end
+
+	for _, ball in ipairs(getAllRealBalls()) do
+		local vel, speed = getBallVelocityAndSpeed(ball)
+		local dist = (root.Position - ball.Position).Magnitude
+		if speed >= (ParryConfig.PreClickMinBallSpeed or 115) and dist <= (ParryConfig.PreClickBallDist or 36) then
+			local toMe = root.Position - ball.Position
+			if toMe.Magnitude > 1e-3 and vel.Magnitude > 1 and toMe.Unit:Dot(vel.Unit) > 0.55 then
+				State.lastPreClickClock = now
+				fireParryAction(computeCurveCFrame(speed), speed, false)
+				break
+			end
+		end
+	end
+end
+
+local function triggerAntiDribble(sourcePos)
+	if not ParryConfig.AntiDribbleEnabled or not canRemoteFire() or shouldPauseAutoParryForSelfFury() then return end
+	local char = LocalPlayer.Character
+	local root = getCharacterRoot(char)
+	if not root then return end
+	if sourcePos and (root.Position - sourcePos).Magnitude > (ParryConfig.AntiDribbleRange or 26) then return end
+
+	local now = os.clock()
+	if (now - (State.lastAntiDribbleClock or 0)) < (ParryConfig.AntiDribbleCooldown or 0.30) then return end
+	State.lastAntiDribbleClock = now
+
+	task.delay(ParryConfig.AntiDribbleDelay or 0.11, function()
+		if not ParryConfig.AntiDribbleEnabled or not canRemoteFire() or shouldPauseAutoParryForSelfFury() then return end
+		local r = getCharacterRoot(LocalPlayer.Character)
+		if not r then return end
+		if sourcePos and (r.Position - sourcePos).Magnitude > ((ParryConfig.AntiDribbleRange or 26) + 5) then return end
+		local spd = getCurrentBallSpeed()
+		fireParryAction(computeCurveCFrame(spd), spd, false)
 	end)
+end
+
+-- ============================================================
+-- SELF SLASHES OF FURY BARRAGE
+-- ============================================================
+local function startSelfFuryBarrage35()
+	if not ParryConfig.SelfFuryAutoHitEnabled then return end
+	if State.selfFuryBarrageActive or State.selfFuryContactTriggered or not isSelfFuryStillActive() then return end
+	State.selfFuryContactTriggered = true
+	State.selfFuryBarrageActive = true
 
 	task.spawn(function()
-		while Running and gui.Parent do
-			statusLbl.Text = string.format("Status: %s | Ping: %dms", StatusText, math.floor(GetPing() + 0.5))
-			task.wait(0.25)
+		local totalHits = math.max(1, tonumber(ParryConfig.SelfFuryTotalHits) or 35)
+		local interval = math.max(0.01, tonumber(ParryConfig.SelfFuryInterval) or 0.045)
+		for i = 1, totalHits do
+			if not isSelfFuryStillActive() or not canRemoteFire() then break end
+			pcall(fireParryAction, computeCurveCFrame(0), 0, true)
+			if i < totalHits then
+				local elapsed = 0
+				while elapsed < interval do
+					if not isSelfFuryStillActive() then break end
+					local step = math.min(0.01, interval - elapsed)
+					task.wait(step)
+					elapsed += step
+				end
+			end
 		end
+		State.selfFuryBarrageActive = false
 	end)
+end
 
-	_G.KAIMOOK_AUTOPARRY_UNLOAD = function()
-		Running = false
-		if charAttrConn then
-			pcall(function() charAttrConn:Disconnect() end)
-			charAttrConn = nil
+local function checkSelfFuryBallContact(root)
+	if not ParryConfig.SelfFuryAutoHitEnabled then return end
+	if not isSelfFuryStillActive() then return end
+	if State.selfFuryContactTriggered or State.selfFuryBarrageActive then return end
+
+	local balls = getAllRealBalls()
+	local tBall = findTrainingBall()
+	if tBall then table.insert(balls, tBall) end
+	for _, ball in ipairs(balls) do
+		if ball and ball.Parent and (root.Position - ball.Position).Magnitude <= (ParryConfig.SelfFuryContactRadius or 5.5) then
+			startSelfFuryBarrage35()
+			break
 		end
-		if _parryConn then _parryConn:Disconnect(); _parryConn = nil end
-		for _, t in pairs(activeParryTasks) do
-			pcall(function() task.cancel(t) end)
-		end
-		table.clear(activeParryTasks)
-		for ball in pairs(Is_Curved_Data) do
-			clearBallState(ball)
-		end
-		for _, c in ipairs(Connections) do
-			pcall(function() c:Disconnect() end)
-		end
-		table.clear(Connections)
-		if _G._KAIMOOK_PRY_DESTROY then pcall(_G._KAIMOOK_PRY_DESTROY) end
-		if gui and gui.Parent then gui:Destroy() end
 	end
 end
 
-_PryEngine.resolve_refs(true)
-StartParryLoop()
-buildUI()
+-- ============================================================
+-- AUTO PARRY EXECUTION
+-- ============================================================
+local function triggerParryForBall(ball, gate, ballSpeed, isTraining)
+	if State.parries > 10000 or not LocalPlayer.Character or not canRemoteFire() then return false end
+	if shouldPauseAutoParryForSelfFury() then return false end
+	if gate.flag ~= 0 then return false end
+
+	gate.flag = 1
+	gate.hitAt = tick()
+
+	fireParryAction(computeCurveCFrame(ballSpeed), ballSpeed, false)
+	if isTraining and ParryConfig.TrainingFallbackKeypress and ParryConfig.ParryMode == "Remote" then
+		pressKeyFallback()
+	end
+
+	State.parries += 1
+	task.delay(0.45, function() if State.parries > 0 then State.parries -= 1 end end)
+	return true
+end
+
+-- ============================================================
+-- SLASHES OF FURY DETECTION (ศัตรู)
+-- ============================================================
+local function isSlashesOfFury(plr, char)
+	local a1 = plr and tostring(plr:GetAttribute("EquippedAbility") or plr:GetAttribute("CurrentlyEquippedAbility") or plr:GetAttribute("Ability") or plr:GetAttribute("ActiveAbility") or "") or ""
+	local a2 = char and tostring(char:GetAttribute("EquippedAbility") or char:GetAttribute("Ability") or char:GetAttribute("ActiveAbility") or "") or ""
+	local s = (a1 .. " " .. a2):lower()
+	return s:find("slashes of fury", 1, true) ~= nil or s:find("slashes_of_fury", 1, true) ~= nil or s:find("slashesoffury", 1, true) ~= nil
+end
+
+local function getServerParryCount(plr, char)
+	local v = (char and char:GetAttribute("ServerParryCount")) or (plr and plr:GetAttribute("ServerParryCount"))
+	return tonumber(v)
+end
+
+local function isFuryActuallyActive(plr, char, st)
+	if not plr or plr == LocalPlayer or not char or not char.Parent then return false end
+	if not isSlashesOfFury(plr, char) then return false end
+	local abActive = char:GetAttribute("AbilityActive") == true
+	local speedOffset = tonumber(char:GetAttribute("SpeedModifiersServerOffset")) or 0
+	local recentHit = st and ((os.clock() - (st.LastHit or 0)) <= (ParryConfig.FuryActiveGraceWindow or 1.35)) and (st.Hits > 0)
+	return abActive or (st and st.RemoteActive == true) or (speedOffset >= ParryConfig.FuryHoldSpeedOffset) or recentHit
+end
+
+local function getDistanceToPlayer(plr)
+	local myRoot = getCharacterRoot(LocalPlayer.Character)
+	local targetRoot = getCharacterRoot(plr and plr.Character)
+	if not myRoot or not targetRoot then return math.huge end
+	return (myRoot.Position - targetRoot.Position).Magnitude
+end
+
+local function resolveFuryPlayer(ref)
+	if typeof(ref) == "Instance" then
+		if ref:IsA("Player") then return ref
+		elseif ref:IsA("Model") then return Players:GetPlayerFromCharacter(ref)
+		else
+			local char = ref:FindFirstAncestorOfClass("Model")
+			if char then return Players:GetPlayerFromCharacter(char) end
+		end
+	elseif type(ref) == "string" and ref ~= "" then
+		local p = Players:FindFirstChild(ref)
+		if p then return p end
+		for _, v in ipairs(Players:GetPlayers()) do
+			if v.Name == ref or v.DisplayName == ref then return v end
+		end
+	elseif type(ref) == "table" then
+		for _, k in ipairs({ "Player", "Character", "From", "from", "Attacker", "Name" }) do
+			if ref[k] ~= nil then
+				local p = resolveFuryPlayer(ref[k])
+				if p then return p end
+			end
+		end
+	end
+	return nil
+end
+
+local function extractFuryAttacker(a1, a2, a3, a4, a5, a6)
+	for _, arg in ipairs({ a4, a1, a2, a3, a5, a6 }) do
+		local p = resolveFuryPlayer(arg)
+		if p then return p end
+	end
+	return nil
+end
+
+local function startFuryTracker(plr, fromRemote)
+	if not plr or plr == LocalPlayer or not plr.Character then return end
+	if not fromRemote and not isSlashesOfFury(plr, plr.Character) then return end
+	Fury_State[plr] = {
+		Active = true, RemoteActive = fromRemote == true, Hits = 0,
+		LastHit = os.clock(), EndedAt = 0, Cached = false,
+		LastServerCount = getServerParryCount(plr, plr.Character), Triggered34 = false,
+	}
+end
+
+local function stopFuryTracker(plr, fromRemote)
+	local st = Fury_State[plr]
+	if not st then return end
+	if fromRemote then st.RemoteActive = false end
+	if st.Active then st.Active = false; st.EndedAt = os.clock() end
+	st.Triggered34 = false
+end
+
+local function checkAndFireFuryAt34(plr, st)
+	if not ParryConfig.FuryTriggerEnabled or not canRemoteFire() or not st or st.Triggered34 then return end
+	if st.Hits < ParryConfig.FuryTargetHitCount then return end
+	if getDistanceToPlayer(plr) <= ParryConfig.FuryMaxDistance then
+		st.Triggered34 = true
+		PryRemote.fire(computeCurveCFrame(0))
+		local burstCount = math.max(1, tonumber(ParryConfig.FuryBurstCount) or 2)
+		local interval = math.max(0.008, tonumber(ParryConfig.FuryBurstInterval) or 0.01)
+		if burstCount > 1 then
+			task.spawn(function()
+				for _ = 2, burstCount do
+					task.wait(interval)
+					if not ParryConfig.FuryTriggerEnabled or not canRemoteFire() then break end
+					if getDistanceToPlayer(plr) > (ParryConfig.FuryMaxDistance + 3) then break end
+					PryRemote.fire(computeCurveCFrame(0))
+				end
+			end)
+		end
+	end
+end
+
+local function addFuryHits(plr, st, amount, bypassCooldown)
+	if not plr or not st then return end
+	local now = os.clock()
+	if not bypassCooldown and (now - (st.LastHit or 0)) < (ParryConfig.FuryHitCooldown or 0.002) then return end
+	if st.Cached and isSlashesOfFury(plr, plr.Character) then
+		st.Cached = false; st.Active = true; st.EndedAt = 0
+	end
+	st.LastHit = now
+	if st.Active then st.EndedAt = 0 end
+	st.Hits += math.max(1, tonumber(amount) or 1)
+	checkAndFireFuryAt34(plr, st)
+end
+
+local function recordFuryHit(plr)
+	if not ParryConfig.FuryTriggerEnabled or not canRemoteFire() or not plr or plr == LocalPlayer then return end
+	local char = plr.Character
+	local st = Fury_State[plr]
+	if not st or not st.Active then return end
+	if not isFuryActuallyActive(plr, char, st) then stopFuryTracker(plr, false); return end
+
+	local cur = getServerParryCount(plr, char)
+	if cur ~= nil then
+		if st.LastServerCount ~= nil and cur > st.LastServerCount then
+			local delta = cur - st.LastServerCount
+			st.LastServerCount = cur
+			addFuryHits(plr, st, delta, true)
+			return
+		end
+		st.LastServerCount = cur
+	end
+	addFuryHits(plr, st, ParryConfig.FuryHitStep, false)
+end
+
+-- ============================================================
+-- SIGNALS
+-- ============================================================
+LocalPlayer.CharacterAdded:Connect(function()
+	stopSelfFuryState()
+	State.waitingCooldownRecover = false
+	resetAllBallGatesToReady()
+end)
+
+pcall(function()
+	ReplicatedStorage.Remotes.DeathBall.OnClientEvent:Connect(function(_, d) State.deathslashActive = d or false end)
+	ReplicatedStorage.Remotes.InfinityBall.OnClientEvent:Connect(function(_, b) State.infinityActive = b or false end)
+
+	local netFolder = ReplicatedStorage:FindFirstChild("Packages")
+		and ReplicatedStorage.Packages:FindFirstChild("_Index")
+		and ReplicatedStorage.Packages._Index:FindFirstChild("sleitnick_net@0.1.0")
+		and ReplicatedStorage.Packages._Index["sleitnick_net@0.1.0"]:FindFirstChild("net")
+
+	if netFolder then
+		local thOn = netFolder:FindFirstChild("RE/TimeHoleActivate")
+		if thOn then thOn.OnClientEvent:Connect(function(p) if resolveFuryPlayer(p) == LocalPlayer then State.timeholeActive = true end end) end
+		local thOff = netFolder:FindFirstChild("RE/TimeHoleDeactivate")
+		if thOff then thOff.OnClientEvent:Connect(function() State.timeholeActive = false end) end
+
+		local sofOn = netFolder:FindFirstChild("RE/SlashesOfFuryActivate")
+		if sofOn then
+			sofOn.OnClientEvent:Connect(function(player)
+				local resolved = resolveFuryPlayer(player)
+				if resolved == LocalPlayer then
+					beginSelfFuryWindow()
+					return
+				end
+				local targetPlr = resolved or extractFuryAttacker(player)
+				if targetPlr then startFuryTracker(targetPlr, true) end
+			end)
+		end
+
+		local sofOff = netFolder:FindFirstChild("RE/SlashesOfFuryEnd")
+		if sofOff then
+			sofOff.OnClientEvent:Connect(function(player)
+				local resolved = resolveFuryPlayer(player)
+				if not player or resolved == LocalPlayer then stopSelfFuryState() end
+				local targetPlr = resolved or extractFuryAttacker(player)
+				if targetPlr then stopFuryTracker(targetPlr, true) end
+			end)
+		end
+
+		for _, child in ipairs(netFolder:GetChildren()) do
+			if child:IsA("RemoteEvent") then
+				local n = child.Name:lower()
+				if n:find("phantom", 1, true) then
+					child.OnClientEvent:Connect(function() triggerPhantomPulse() end)
+				elseif n:find("dribble", 1, true) then
+					child.OnClientEvent:Connect(function(src)
+						local p = resolveFuryPlayer(src)
+						if p and p ~= LocalPlayer then
+							local r = getCharacterRoot(p.Character)
+							triggerAntiDribble(r and r.Position or nil)
+						end
+					end)
+				end
+			end
+		end
+	end
+
+	local parryEv = ReplicatedStorage.Remotes:FindFirstChild("ParrySuccessAll") or ReplicatedStorage.Remotes:FindFirstChild("ParrySuccess")
+	if parryEv and parryEv:IsA("RemoteEvent") then
+		parryEv.OnClientEvent:Connect(function(a1, a2, a3, a4, a5, a6)
+			if not ParryConfig.Enabled then return end
+			for _, arg in ipairs({ a1, a2, a3, a4, a5, a6 }) do
+				local p = resolveFuryPlayer(arg)
+				if p == LocalPlayer then
+					State.lastParriedTime = os.clock()
+					if isBlockInCooldown() then
+						State.parryExhaustedUntil = os.clock() + (ParryConfig.CooldownTrackWindow or 2.2)
+					end
+				elseif p and p ~= LocalPlayer then
+					resetAllBallGatesToReady()
+				end
+			end
+			if not ParryConfig.FuryTriggerEnabled then return end
+			local attacker = extractFuryAttacker(a1, a2, a3, a4, a5, a6)
+			if attacker and attacker ~= LocalPlayer and Fury_State[attacker] and Fury_State[attacker].Active then
+				recordFuryHit(attacker)
+			end
+		end)
+	end
+end)
+
+if State.furyRemovingConn then State.furyRemovingConn:Disconnect() end
+State.furyRemovingConn = Players.PlayerRemoving:Connect(function(plr) Fury_State[plr] = nil end)
+
+if State.furyConn then State.furyConn:Disconnect() end
+State.furyConn = RunService.Heartbeat:Connect(function()
+	if not ParryConfig.Enabled then return end
+	updateCooldownRecoverState()
+
+	if ParryConfig.SpamEnabled and not isInMatchOrTraining() then
+		ParryConfig.SpamEnabled = false
+		if type(syncSpamVisual) == "function" then pcall(syncSpamVisual) end
+	end
+
+	local myChar = LocalPlayer.Character
+	local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
+	if not myChar or not myHum or myHum.Health <= 0 then
+		stopSelfFuryState()
+	elseif isSlashesOfFury(LocalPlayer, myChar) then
+		local myActive = myChar:GetAttribute("AbilityActive") == true
+		if myActive then
+			beginSelfFuryWindow()
+		elseif State.slashesoffuryActive and myChar:GetAttribute("AbilityActive") == false then
+			stopSelfFuryState()
+		end
+	elseif State.slashesoffuryActive and (os.clock() - (State.selfFuryStartedAt or 0)) > (ParryConfig.SelfFuryMaxFallbackSec or 4.5) then
+		stopSelfFuryState()
+	end
+
+	if not ParryConfig.FuryTriggerEnabled then return end
+	local now = os.clock()
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= LocalPlayer then
+			local char = p.Character
+			local st = Fury_State[p]
+			if isFuryActuallyActive(p, char, st) then
+				if not st or not st.Active then startFuryTracker(p, false); st = Fury_State[p] end
+				st.Cached = false; st.EndedAt = 0
+				local cur = getServerParryCount(p, char)
+				if cur ~= nil then
+					if st.LastServerCount ~= nil and cur > st.LastServerCount then
+						local delta = cur - st.LastServerCount
+						st.LastServerCount = cur
+						addFuryHits(p, st, delta, true)
+					else
+						st.LastServerCount = cur
+					end
+				end
+			elseif st then
+				if st.Active then st.Active = false; st.EndedAt = now end
+				if not st.Cached and st.EndedAt > 0 and (now - st.EndedAt) >= (ParryConfig.FuryHoldAfterEnd or 1.8) then
+					st.Cached = true; st.Hits = 0; st.RemoteActive = false
+				end
+			end
+		end
+	end
+end)
+
+-- ============================================================
+-- SPAM LOOP
+-- ============================================================
+State.spamTask = task.spawn(function()
+	while true do
+		task.wait(math.max(0.015, tonumber(ParryConfig.SpamInterval) or 0.035))
+		if not isInMatchOrTraining() then
+			if ParryConfig.SpamEnabled then
+				ParryConfig.SpamEnabled = false
+				if type(syncSpamVisual) == "function" then pcall(syncSpamVisual) end
+			end
+			continue
+		end
+		if ParryConfig.Enabled and ParryConfig.SpamEnabled then
+			local spd = getCurrentBallSpeed()
+			pcall(fireParryAction, computeCurveCFrame(spd), spd, true)
+		end
+	end
+end)
+
+-- ============================================================
+-- AUTO PARRY LOOP (PRESIMULATION + CLOSING VELOCITY TTI)
+-- ============================================================
+local function startAutoParry()
+	if State.conn then State.conn:Disconnect(); State.conn = nil end
+	State.conn = RunService.PreSimulation:Connect(function(dt)
+		if not ParryConfig.Enabled then return end
+		local char = LocalPlayer.Character
+		local root = getCharacterRoot(char)
+		if not root then return end
+
+		if shouldPauseAutoParryForSelfFury() then
+			checkSelfFuryBallContact(root)
+			return
+		end
+
+		runPreClickCheck(root)
+
+		local balls = getAllRealBalls()
+		local oneBall = getRealBall()
+		local pingSec = getPingMs() / 1000
+		local framePad = math.clamp(dt or 0.016, 0.004, 0.05)
+
+		for _, ball in ipairs(balls) do
+			if not ball then continue end
+			hookBallTargetReset(ball)
+
+			local zoomies = ball:FindFirstChild("zoomies")
+			if not zoomies then continue end
+
+			local ballTarget = ball:GetAttribute("target")
+			local gate = updateBallGate(ball, ballTarget)
+			local vel = zoomies.VectorVelocity
+			local speed = vel.Magnitude
+
+			if ballTarget == LocalPlayer.Name or (ball.Position - root.Position).Magnitude <= ParryConfig.MaxEngageDistance then
+				tryAntiPhantomDash(ball, speed, gate)
+			end
+			gate.prevSpeed = speed
+
+			if ballTarget ~= LocalPlayer.Name or gate.flag == 1 then continue end
+
+			local toRoot = root.Position - ball.Position
+			local distance = toRoot.Magnitude
+			local closingSpeed = (distance > 1e-3 and speed > 1e-3) and (vel:Dot(toRoot.Unit)) or speed
+			local effectiveSpeed = math.max(speed, closingSpeed)
+
+			local ping = getPingMs() / 10
+			local pingThreshold = math.clamp(ping / 10, 5, 17)
+			local cappedSpeedDiff = math.min(math.max(effectiveSpeed - 9.5, 0), 650)
+			local speedDivisor = (2.35 + cappedSpeedDiff * 0.002) * State.divisorMultiplier
+			local parryAccuracy = pingThreshold + math.max(effectiveSpeed / speedDivisor, 9.5)
+			local curved = isBallCurved()
+
+			if ball:FindFirstChild("AeroDynamicSlashVFX") then
+				ball.AeroDynamicSlashVFX:Destroy()
+				State.tornadoTime = tick()
+			end
+			if Runtime:FindFirstChild("Tornado") and (tick() - State.tornadoTime) < ((Runtime.Tornado:GetAttribute("TornadoTime") or 1) + 0.314159) then
+				continue
+			end
+			if oneBall and oneBall:GetAttribute("target") == LocalPlayer.Name and curved then continue end
+			if ball:FindFirstChild("ComboCounter") or root:FindFirstChild("SingularityCape") then continue end
+			if State.infinityActive or State.deathslashActive or State.timeholeActive then continue end
+
+			runCooldownProtection(ball, distance, parryAccuracy)
+
+			local predictedDist = distance - (closingSpeed * (pingSec * 0.65 + framePad * 0.5))
+			if distance <= parryAccuracy or predictedDist <= (parryAccuracy * 0.72) then
+				triggerParryForBall(ball, gate, speed, false)
+			end
+		end
+
+		local trainingBall = findTrainingBall()
+		if trainingBall then
+			hookBallTargetReset(trainingBall)
+			local targetAttr = trainingBall:GetAttribute("target")
+			local tGate = updateBallGate(trainingBall, targetAttr or LocalPlayer.Name)
+			local _, speed = getBallVelocityAndSpeed(trainingBall)
+
+			if (targetAttr == nil or targetAttr == LocalPlayer.Name) and (trainingBall.Position - root.Position).Magnitude <= ParryConfig.MaxEngageDistance then
+				tryAntiPhantomDash(trainingBall, speed, tGate)
+			end
+			tGate.prevSpeed = speed
+
+			if (targetAttr == nil or targetAttr == LocalPlayer.Name) and tGate.flag == 0 then
+				local distance = (root.Position - trainingBall.Position).Magnitude
+				local ping = getPingMs() / 10
+				local pingThreshold = math.clamp(ping / 10, 5, 17)
+				local cappedSpeedDiff = math.min(math.max(speed - 9.5, 0), 650)
+				local speedDivisor = (2.35 + cappedSpeedDiff * 0.002) * State.divisorMultiplier
+				local parryAccuracy = pingThreshold + math.max(speed / speedDivisor, 11)
+
+				if distance <= parryAccuracy then
+					local now = os.clock()
+					if (now - (State.lastTrainingFireClock or 0)) >= (ParryConfig.TrainingCooldown or 0.015) then
+						State.lastTrainingFireClock = now
+						triggerParryForBall(trainingBall, tGate, speed, true)
+					end
+				end
+			end
+		end
+	end)
+end
+
+startAutoParry()
